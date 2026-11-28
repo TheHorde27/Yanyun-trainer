@@ -1,8 +1,8 @@
 # Phase 1 / Sprint 1.2 阶段交付报告
 
-> - **复审基线**：`91fa05d`（Sprint 1.1 通过） → `1dde046`（Sprint 1.2 初版 / 旧库与旧导出兼容基线） → `d3258a8`（首轮 5 项复审修复） → **本轮两项 P1 修复（未提交本地工作区）**
-> - **本次授权范围**：仅限 **Phase 1 / Sprint 1.2**（纯标准库领域核心模型、统一 8 条素材保护判定、独立 SQLite WAL 仓储/版本化迁移与迁移前快照/JSON 备份恢复、持久化本轮预算会话、单步报价实体与修订绑定存储、原子幂等操作反馈含延迟反馈轮次归属与 UTC 实际时刻顺序判定）。**Sprint 1.3（计算/优化/规划）与 Sprint 1.4（OCR/API/UI）另行审核放行；真实游戏材料消耗建议仍以实机样本验收为放行条件。**
-> - **交付状态**：Sprint 1.2 含两项 P1 复审修复已在本地完成全部自动化校验，保留本地改动供 Codex 复审（未执行 `git commit`、`git push` 或发布）。
+> - **复审基线**：`91fa05d`（Sprint 1.1 通过） → `1dde046`（原始 11 列 v1 基线） → `d3258a8`（13 列 v1 基线） → `6475653`（两项 P1 修复） → **本轮双形态 v1 升级与恢复兼容修复（未提交本地工作区）**
+> - **本次授权范围**：仅限 **Phase 1 / Sprint 1.2**（纯标准库领域核心模型、统一 8 条素材保护判定、独立 SQLite WAL 仓储/版本化迁移与迁移前快照/JSON 备份恢复、持久化本轮预算会话、单步报价实体与修订绑定存储、原子幂等操作反馈含延迟反馈轮次归属与 UTC 实际时刻顺序判定，以及 `1dde046`/`d3258a8` 两种实际 v1 结构的原地升级与逻辑 JSON 恢复兼容）。**Sprint 1.3（计算/优化/规划）与 Sprint 1.4（OCR/API/UI）另行审核放行；真实游戏材料消耗建议仍以实机样本验收为放行条件。**
+> - **交付状态**：Sprint 1.2 含双形态 v1 兼容修复已在本地完成全部自动化校验，保留本地改动供外部复审（未执行 `git commit`、`git push` 或发布）。
 
 ---
 
@@ -17,8 +17,8 @@
 
 ### 1.2 独立 SQLite 持久化适配器层（`src/yanyun_optimizer/adapters/sqlite/`）
 - [connection.py](../../src/yanyun_optimizer/adapters/sqlite/connection.py)：强制开启 `WAL`、`foreign_keys = ON`、`busy_timeout = 5000`，提供写事务 `immediate_transaction`（`BEGIN IMMEDIATE`）与单快照一致读事务 `read_snapshot_transaction`（`BEGIN DEFERRED` + 退出 `ROLLBACK`）。
-- [migrations.py](../../src/yanyun_optimizer/adapters/sqlite/migrations.py)：版本化 SQL 迁移引擎。**`schema v1` 保持与 `1dde046` 完全一致**（15 张核心表，`action_feedbacks` 为原始 11 列）；新增独立 **`schema v2`** 迁移（为 `action_feedbacks` 增补 `request_fingerprint` 与 `target_equipment_id` 列、创建 `(character_id, target_equipment_id)` 索引并从 `receipt_json` 自动回填历史 `target_equipment_id`），升级已有数据库前自动通过 `sqlite3.Connection.backup()` 创建 `backups/pre_migration_v{from}_to_v{to}_{ts}.db` 热快照，且支持旧版备份恢复后数据回填（`apply_post_restore_data_backfills`）。
-- [backup.py](../../src/yanyun_optimizer/adapters/sqlite/backup.py)：SQLite 热备份、基于同一读快照（`read_snapshot_transaction`）导出 `schema_version` 与全部 15 张表的逻辑 JSON 导出，以及支持 `schema_version` 1（`1dde046` 旧版）与 2 的严格校验原子恢复（按备份声明的 `schema_version` 建表试恢复、在 `:memory:` 中演练向前迁移至最新版并验证全部外键/CHECK/跨表角色一致性；校验失败报错且不改动现网库；通过并确认 `acknowledge_local_only=True` 后生成 `pre_restore_*.db` 并恢复回填）。
+- [migrations.py](../../src/yanyun_optimizer/adapters/sqlite/migrations.py)：版本化 SQL 迁移引擎。**`schema v1` 保持与 `1dde046` 完全一致**（15 张核心表，`action_feedbacks` 为原始 11 列）；独立 **`schema v2`** 迁移基于 `PRAGMA table_info(action_feedbacks)` 识别 `1dde046`（11 列）与 `d3258a8`（13 列）两种实际 v1 形态，按需补齐缺失字段、补建 `(character_id, target_equipment_id)` 索引并对空 `target_equipment_id` 执行回填，完整保留 `d3258a8` 已存在的 SHA-256 指纹与关联；升级已有数据库前自动创建 `backups/pre_migration_v{from}_to_v{to}_{ts}.db` 热快照。
+- [backup.py](../../src/yanyun_optimizer/adapters/sqlite/backup.py)：SQLite 热备份、基于同一读快照（`read_snapshot_transaction`）导出 `schema_version` 与全部 15 张表的逻辑 JSON 导出，以及支持 `schema_version` 1（`1dde046` 11 列与 `d3258a8` 13 列两种已知形态）与 2 的严格校验原子恢复（拦截缺表、未知列、半残/混杂 v1 列形态、NOT NULL 与外键违例；在 `:memory:` 中按识别形态试恢复并演练升级至 v2；校验失败报错且不改动现网库；通过并确认 `acknowledge_local_only=True` 后生成 `pre_restore_*.db` 并恢复回填）。
 - [repository.py](../../src/yanyun_optimizer/adapters/sqlite/repository.py)：`SqliteCharacterRepository` 完整仓储，强化角色 `state_version`/`active_loadout_id` 仓储托管、跨角色所有权隔离、`save_equipment` 终态生命周期防绕过与修订自动轮换、素材候选池过滤、持久化 `CultivationSession`、报价存取与修订匹配，以及单一事务原子幂等 `submit_action_feedback()`（含 v2 指纹 + v1 历史缺指纹兼容防重复扣减、基于真实 UTC 瞬时时刻的装备顺序/同刻冲突/时区归属校验与非法无时区输入拒绝）。
 
 ### 1.3 自动化验收测试与 SDD 文档同步
@@ -52,12 +52,21 @@
 | **P1-1. 真实数据库升级路径（v1 → v2）、旧版 JSON 恢复与历史缺指纹幂等兼容** | `d3258a8` 直接修改了 `V1_INITIAL_SCHEMA_SQL`，导致已记录 `schema v1` 的 `1dde046` 真实旧库无法触发迁移、缺少 `request_fingerprint`/`target_equipment_id` 字段且不生成迁移前快照；缺少指纹的历史反馈在同键重试时被误判冲突；`schema_version: 1` 旧导出需兼容升级恢复。 | [migrations.py](../../src/yanyun_optimizer/adapters/sqlite/migrations.py)（恢复原始 `V1_INITIAL_SCHEMA_SQL`、新增独立 `v2` 迁移 `V2_ACTION_FEEDBACK_METADATA_SQL` + `V2_ACTION_FEEDBACK_BACKFILL_SQL` + `apply_post_restore_data_backfills`、`LATEST_SCHEMA_VERSION = 2`）；[backup.py](../../src/yanyun_optimizer/adapters/sqlite/backup.py)（`REQUIRED_TABLES_BY_SCHEMA_VERSION` 注册 v1/v2、`_validate_backup_payload` 内存试迁移验证、`restore_logical_json` 恢复后回填）；[repository.py](../../src/yanyun_optimizer/adapters/sqlite/repository.py)（`_check_legacy_idempotency_compatibility`：缺指纹历史行强制验 `character_id` 与全部保留字段及审计 `resource_spends`，匹配则原回执重试不重复扣减，冲突报 `IDEMPOTENCY_KEY_CONFLICT_LEGACY_MISMATCH`）。 | ✅ `test_real_v1_database_upgrade_to_v2_creates_snapshot_preserves_data_and_legacy_idempotency` 与 `test_restore_legacy_v1_logical_json_backup_into_v2_db_and_legacy_idempotency` 通过（验证 `pre_migration_v1_to_v2_*.db` 快照保留 v1 结构、装备/预算保留、历史 `target_equipment_id` 回填并拦截更早补录、旧幂等键安全重试不重复扣减、新反馈可提交、再次启动不重复迁移，以及旧版 `schema_version=1` JSON 恢复与篡改拦截）。 |
 | **P1-2. 按真实 UTC 时刻判定反馈先后与轮次归属** | `d3258a8` 使用字符串字典序比较 `occurred_at` 与 `session.created_at`：先提交 `2026-11-29T00:30:00+00:00`，再补录更早的 `2026-11-29T08:00:00+08:00`（`00:00 UTC`）时因 `"08:00..." > "00:30..."` 被放行覆盖新词条；非法/无时区字符串与同一 UTC 时刻无法判序冲突未拦截。 | [errors.py](../../src/yanyun_optimizer/domain/errors.py)（`InvalidTimestampError`）；[ids.py](../../src/yanyun_optimizer/domain/ids.py)（`parse_utc_timestamp`、`format_utc_timestamp`）；[repository.py](../../src/yanyun_optimizer/adapters/sqlite/repository.py)（`submit_action_feedback` 入口严格校验并归一 UTC、装备顺序检查按解析后 UTC 时刻拦截 `<` 延迟冲突 `DELAYED_EQUIPMENT_MUTATION_CONFLICT` 与 `==` 同刻判序冲突 `AMBIGUOUS_FEEDBACK_ORDER_CONFLICT`，`_resolve_feedback_session` 双向按 UTC 时刻比较 `occurred_at` 与 `session.created_at`）。 | ✅ `test_utc_instant_ordering_blocks_older_tz_same_instant_and_invalid_timestamps` 通过（覆盖 `00:30+00:00` 先录后补 `08:00+08:00` 拦截与词条/库存/预算/版本全一致、非法与无时区输入拒绝、`08:30+08:00` 同刻冲突、相同请求幂等重试、`AC-051` 跨轮次补录，以及单轮时区归属双向校验）。 |
 
-### 2.3 全量复现命令与实测结果
+### 2.3 双形态 v1 升级与备份恢复兼容复验（基于 `6475653`，覆盖 `1dde046` 与 `d3258a8`）
+
+> 按 SDD 先补充真实 `d3258a8` 13 列 v1 库与含反馈记录 JSON 备份回归（修前在 `6475653` 复现 `OperationalError: duplicate column name: request_fingerprint` 与 `UNKNOWN_BACKUP_COLUMN`：`3 failed, 44 passed`），修复后全量转绿（`47 passed`）。
+
+| 历史 v1 形态 | 原地升级（v1 → v2）实测 | 逻辑 JSON 恢复（`schema_version=1` → v2）实测 | 修复位置（文件与函数） |
+| :--- | :--- | :--- | :--- |
+| **`1dde046` 原始 v1**（`action_feedbacks` 11 列，无指纹/装备列） | ✅ `test_real_v1_database_upgrade_to_v2_creates_snapshot_preserves_data_and_legacy_idempotency` 通过：生成 `pre_migration_v1_to_v2_*.db`（保留 11 列），补齐两列与索引并从 `receipt_json` 回填 `target_equipment_id`；装备/库存/预算保留；缺指纹旧键重试返原回执零重复扣减、异操作报 `IDEMPOTENCY_KEY_CONFLICT_LEGACY_MISMATCH`；新反馈可提交，重启不重复迁移。 | ✅ `test_restore_legacy_v1_logical_json_backup_into_v2_db_and_legacy_idempotency` 通过：11 列 v1 JSON 恢复并回填 `target_equipment_id`；旧键重试零重复扣减；拒绝未知列（`UNKNOWN_BACKUP_COLUMN`）与半残列形态（`INCONSISTENT_V1_BACKUP_SCHEMA`）。 | [migrations.py](../../src/yanyun_optimizer/adapters/sqlite/migrations.py)（`Migration.apply_fn`、`_apply_v2_action_feedback_metadata`、`apply_v1_shape_ddl`、`execute_migration_in_conn`）。 |
+| **`d3258a8` 扩展 v1**（`action_feedbacks` 13 列，已含真实 SHA-256 指纹与装备列） | ✅ `test_real_d3258a8_v1_database_upgrade_to_v2_preserves_fingerprints_and_idempotency` 通过：按实际列检查跳过重复 `ALTER TABLE`，生成 `pre_migration_v1_to_v2_*.db`，补建索引并完整保留既有 SHA-256 指纹与 `target_equipment_id`；装备/库存/预算/回执保留；旧请求重试返原回执零重复扣减、同键异操作触发严格指纹冲突（`IDEMPOTENCY_KEY_CONFLICT_DIFFERENT_OPERATION`）；新反馈可提交，重启不重复迁移。 | ✅ `test_restore_d3258a8_v1_logical_json_backup_with_feedback_rows_and_reject_invalid` 通过：含 2 条真实反馈（含装备变更与纯支出 `target_equipment_id=None`）的 `d3258a8` v1 JSON 成功恢复并完整保留 SHA-256 指纹与关联；旧请求重试零重复扣减且可提交新反馈；仍严格拒绝缺表（`MISSING_BACKUP_TABLES`）、未知列（`UNKNOWN_BACKUP_COLUMN`）、混杂形态（`INCONSISTENT_V1_BACKUP_SCHEMA`）及 `request_fingerprint=None`（`INVALID_BACKUP_CONSTRAINTS`）。 | [backup.py](../../src/yanyun_optimizer/adapters/sqlite/backup.py)（`V1_D3258A8_EXTRA_FEEDBACK_COLS`、`_detect_v1_feedback_variant`、`_validate_backup_payload`）。 |
+
+### 2.4 全量复现命令与实测结果
 
 | 检查项 | 复现命令 | 实测结果 |
 | :--- | :--- | :--- |
 | **规则校验 CLI 回归** | `.\.venv\Scripts\python.exe -m yanyun_optimizer.rules --rules-dir rules --include-synthetic tests/fixtures/synthetic` | ✅ 通过（`OK: validated 6 file(s) with 0 errors.`） |
-| **全量单元测试（pytest）** | `.\.venv\Scripts\pytest.exe` | ✅ 通过（`45 passed`：含 Sprint 1.1 全部 21 项回归 + Sprint 1.2 初版 15 项 + 首轮复审 6 项 + 本轮两项 P1 专项 3 项回归） |
+| **全量单元测试（pytest）** | `.\.venv\Scripts\pytest.exe` | ✅ 通过（`47 passed`：含 Sprint 1.1 全部 21 项 + Sprint 1.2 初版 15 项 + 首轮复审 6 项 + 两项 P1 3 项 + 本轮 `d3258a8` v1 专项 2 项回归，跨时区反馈回归完整保留） |
 | **代码检查（Ruff）** | `.\.venv\Scripts\ruff.exe check src tests` | ✅ 通过（`All checks passed!`） |
 | **类型检查（mypy strict）** | `.\.venv\Scripts\mypy.exe src tests` | ✅ 通过（`Success: no issues found in 25 source files`） |
 | **Git 格式校验** | `git diff --check 91fa05d` | ✅ 退出码 `0`，无空白/格式错误（仅 Windows `LF → CRLF` 提示） |

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 from yanyun_optimizer.adapters.sqlite.connection import (
     immediate_transaction,
@@ -21,7 +22,8 @@ class Migration:
 
     version: int
     description: str
-    sql: str
+    sql: str = ""
+    apply_fn: Callable[[sqlite3.Connection], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -274,17 +276,50 @@ WHERE target_equipment_id IS NULL
   AND json_extract(receipt_json, '$.updated_equipment_id') IS NOT NULL;
 """
 
-V2_ACTION_FEEDBACK_METADATA_SQL = (
-    """
-ALTER TABLE action_feedbacks ADD COLUMN request_fingerprint TEXT NOT NULL DEFAULT '';
-ALTER TABLE action_feedbacks ADD COLUMN target_equipment_id TEXT;
-"""
-    + V2_ACTION_FEEDBACK_BACKFILL_SQL
-    + """
+V2_ACTION_FEEDBACK_INDEX_SQL = """
 CREATE INDEX IF NOT EXISTS idx_action_feedbacks_char_eq
 ON action_feedbacks(character_id, target_equipment_id);
 """
-)
+
+
+def _apply_v2_action_feedback_metadata(conn: sqlite3.Connection) -> None:
+    """Schema-aware v2 upgrade supporting both 1dde046 (11-col) and d3258a8 (13-col) v1 DBs."""
+    cols = {
+        str(row[1]) for row in conn.execute("PRAGMA table_info(action_feedbacks);").fetchall()
+    }
+    if "request_fingerprint" not in cols:
+        conn.execute(
+            "ALTER TABLE action_feedbacks ADD COLUMN request_fingerprint TEXT NOT NULL DEFAULT '';"
+        )
+    if "target_equipment_id" not in cols:
+        conn.execute("ALTER TABLE action_feedbacks ADD COLUMN target_equipment_id TEXT;")
+    for stmt in _split_sql_statements(V2_ACTION_FEEDBACK_BACKFILL_SQL):
+        conn.execute(stmt)
+    for stmt in _split_sql_statements(V2_ACTION_FEEDBACK_INDEX_SQL):
+        conn.execute(stmt)
+
+
+def apply_v1_shape_ddl(
+    conn: sqlite3.Connection, *, variant: Literal["1dde046", "d3258a8"]
+) -> None:
+    """Create an isolated v1 schema matching either 1dde046 (11-col) or d3258a8 (13-col)."""
+    for stmt in _split_sql_statements(V1_INITIAL_SCHEMA_SQL):
+        conn.execute(stmt)
+    if variant == "d3258a8":
+        conn.execute(
+            "ALTER TABLE action_feedbacks ADD COLUMN request_fingerprint TEXT NOT NULL DEFAULT '';"
+        )
+        conn.execute("ALTER TABLE action_feedbacks ADD COLUMN target_equipment_id TEXT;")
+
+
+def execute_migration_in_conn(conn: sqlite3.Connection, migration: Migration) -> None:
+    """Execute a migration's Python hook and/or SQL statements inside an active transaction."""
+    if migration.apply_fn is not None:
+        migration.apply_fn(conn)
+    if migration.sql.strip():
+        for statement in _split_sql_statements(migration.sql):
+            conn.execute(statement)
+
 
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(
@@ -295,7 +330,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(
         version=2,
         description="Add action_feedbacks request_fingerprint and target_equipment_id backfill",
-        sql=V2_ACTION_FEEDBACK_METADATA_SQL,
+        apply_fn=_apply_v2_action_feedback_metadata,
     ),
 )
 
@@ -383,8 +418,7 @@ def apply_migrations(
     try:
         for migration in pending:
             with immediate_transaction(conn):
-                for statement in _split_sql_statements(migration.sql):
-                    conn.execute(statement)
+                execute_migration_in_conn(conn, migration)
                 conn.execute(
                     "INSERT INTO schema_migrations(version, description, applied_at) "
                     "VALUES (?, ?, ?);",

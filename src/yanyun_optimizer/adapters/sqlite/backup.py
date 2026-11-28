@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from yanyun_optimizer.adapters.sqlite.connection import (
     immediate_transaction,
@@ -17,9 +17,10 @@ from yanyun_optimizer.adapters.sqlite.connection import (
 from yanyun_optimizer.adapters.sqlite.migrations import (
     LATEST_SCHEMA_VERSION,
     MIGRATIONS,
-    _split_sql_statements,
     apply_migrations,
     apply_post_restore_data_backfills,
+    apply_v1_shape_ddl,
+    execute_migration_in_conn,
 )
 from yanyun_optimizer.domain.errors import BackupRestoreAcknowledgementError, DomainError
 from yanyun_optimizer.domain.ids import utc_now_iso
@@ -53,6 +54,45 @@ REQUIRED_TABLES_BY_SCHEMA_VERSION: dict[int, tuple[str, ...]] = {
     1: EXPORT_TABLE_ORDER,
     2: EXPORT_TABLE_ORDER,
 }
+
+V1_D3258A8_EXTRA_FEEDBACK_COLS: frozenset[str] = frozenset(
+    {"request_fingerprint", "target_equipment_id"}
+)
+
+
+def _detect_v1_feedback_variant(
+    tables_obj: Mapping[str, Any],
+) -> Literal["1dde046", "d3258a8"]:
+    """Detect whether a schema_version=1 backup uses the 1dde046 (11-col) or d3258a8 (13-col)."""
+    raw_rows = tables_obj["action_feedbacks"]
+    if not isinstance(raw_rows, list) or not raw_rows:
+        return "1dde046"
+
+    observed_shapes: set[frozenset[str]] = set()
+    for row_data in raw_rows:
+        if not isinstance(row_data, Mapping) or not row_data:
+            return "1dde046"
+        extra_present = frozenset(set(row_data.keys()) & V1_D3258A8_EXTRA_FEEDBACK_COLS)
+        if extra_present not in {frozenset(), V1_D3258A8_EXTRA_FEEDBACK_COLS}:
+            raise DomainError(
+                code="INCONSISTENT_V1_BACKUP_SCHEMA",
+                message=(
+                    "v1 backup action_feedbacks rows must match either the 1dde046 shape "
+                    "(neither request_fingerprint nor target_equipment_id) or the d3258a8 "
+                    "shape (both columns present)."
+                ),
+            )
+        observed_shapes.add(extra_present)
+
+    if len(observed_shapes) > 1:
+        raise DomainError(
+            code="INCONSISTENT_V1_BACKUP_SCHEMA",
+            message=(
+                "v1 backup mixes 1dde046 and d3258a8 action_feedbacks row shapes in one payload."
+            ),
+        )
+    only_shape = next(iter(observed_shapes))
+    return "d3258a8" if only_shape == V1_D3258A8_EXTRA_FEEDBACK_COLS else "1dde046"
 
 
 @dataclass(frozen=True)
@@ -234,10 +274,13 @@ def _validate_backup_payload(payload: Mapping[str, Any]) -> tuple[int, tuple[str
     mem_conn.row_factory = sqlite3.Row
     mem_conn.execute("PRAGMA foreign_keys = ON;")
     try:
-        for migration in MIGRATIONS:
-            if migration.version <= schema_ver:
-                for stmt in _split_sql_statements(migration.sql):
-                    mem_conn.execute(stmt)
+        if schema_ver == 1:
+            v1_variant = _detect_v1_feedback_variant(tables_obj)
+            apply_v1_shape_ddl(mem_conn, variant=v1_variant)
+        else:
+            for migration in MIGRATIONS:
+                if migration.version <= schema_ver:
+                    execute_migration_in_conn(mem_conn, migration)
         with immediate_transaction(mem_conn):
             _load_rows_into_conn(mem_conn, tables_obj, required_tables)
             bad_active = mem_conn.execute(
@@ -273,8 +316,7 @@ def _validate_backup_payload(payload: Mapping[str, Any]) -> tuple[int, tuple[str
             if migration.version > schema_ver:
                 try:
                     with immediate_transaction(mem_conn):
-                        for stmt in _split_sql_statements(migration.sql):
-                            mem_conn.execute(stmt)
+                        execute_migration_in_conn(mem_conn, migration)
                 except (sqlite3.IntegrityError, sqlite3.OperationalError) as exc:
                     raise DomainError(
                         code="INVALID_BACKUP_UPGRADE",

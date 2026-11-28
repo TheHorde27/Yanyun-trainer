@@ -57,6 +57,7 @@ from yanyun_optimizer.domain import (
     TransmuteStatus,
     VaultStatEntry,
     active_equipped_equipments,
+    compute_feedback_fingerprint,
     new_uuid7,
 )
 
@@ -1040,8 +1041,23 @@ def test_restore_legacy_v1_logical_json_backup_into_v2_db_and_legacy_idempotency
     live_char = new_uuid7()
     target_repo.save_character(Character(character_id=live_char, name="现网角色"))
 
-    # Corrupt v1 payload (sneaking v2-only column into schema_version=1 export) must fail
-    bad_v1 = {
+    # Corrupt v1 payload (genuinely unknown column) must fail with UNKNOWN_BACKUP_COLUMN
+    bad_v1_unknown_col = {
+        **v1_export,
+        "tables": {
+            **v1_export["tables"],
+            "action_feedbacks": [
+                {**v1_export["tables"]["action_feedbacks"][0], "bogus_col": "forged"}
+            ],
+        },
+    }
+    with pytest.raises(DomainError) as exc_bad_v1:
+        restore_logical_json(target_db, bad_v1_unknown_col, acknowledge_local_only=True)
+    assert exc_bad_v1.value.code == "UNKNOWN_BACKUP_COLUMN"
+    assert target_repo.get_character(live_char) is not None
+
+    # Half-baked v1 payload (only request_fingerprint without target_equipment_id) must fail
+    bad_v1_half = {
         **v1_export,
         "tables": {
             **v1_export["tables"],
@@ -1050,9 +1066,9 @@ def test_restore_legacy_v1_logical_json_backup_into_v2_db_and_legacy_idempotency
             ],
         },
     }
-    with pytest.raises(DomainError) as exc_bad_v1:
-        restore_logical_json(target_db, bad_v1, acknowledge_local_only=True)
-    assert exc_bad_v1.value.code == "UNKNOWN_BACKUP_COLUMN"
+    with pytest.raises(DomainError) as exc_half_v1:
+        restore_logical_json(target_db, bad_v1_half, acknowledge_local_only=True)
+    assert exc_half_v1.value.code == "INCONSISTENT_V1_BACKUP_SCHEMA"
     assert target_repo.get_character(live_char) is not None
 
     # Valid v1 logical JSON backup restores cleanly into v2 DB and backfills target_equipment_id
@@ -1090,3 +1106,495 @@ def test_restore_legacy_v1_logical_json_backup_into_v2_db_and_legacy_idempotency
     assert replayed.feedback_id == ids["feedback_id"]
     bal_after = restored.get_resource_balance(ids["char_id"], "lvzhun_stone", "115")
     assert bal_after is not None and bal_after.quantity == 8
+
+
+def _create_authentic_d3258a8_v1_database(
+    db_path: Path,
+) -> tuple[dict[str, str], ActionFeedbackRequest, str]:
+    """Create a real d3258a8 schema-v1 DB (schema v1 with 13-column action_feedbacks)."""
+    from yanyun_optimizer.adapters.sqlite.migrations import (
+        V1_INITIAL_SCHEMA_SQL,
+        _split_sql_statements,
+    )
+
+    char_id = new_uuid7()
+    other_char_id = new_uuid7()
+    ring_id = new_uuid7()
+    rev1_id = new_uuid7()
+    rev2_id = new_uuid7()
+    session_id = new_uuid7()
+    fb_eq_id = new_uuid7()
+    fb_spend_id = new_uuid7()
+    now_iso = "2026-11-28T11:00:00+00:00"
+
+    orig_req = ActionFeedbackRequest(
+        idempotency_key="K_D3258A8_V1",
+        character_id=char_id,
+        action_type=FeedbackActionType.TUNE_NEXT_SLOT,
+        target_session_id=session_id,
+        target_equipment_mutation=EquipmentMutation(
+            equipment_id=ring_id,
+            tuned_count=1,
+        ),
+        resource_spends=(ResourceSpendItem("lvzhun_stone", "115", 2),),
+        occurred_at=now_iso,
+    )
+    orig_fp = compute_feedback_fingerprint(orig_req)
+
+    spend_req = ActionFeedbackRequest(
+        idempotency_key="K_D3258A8_SPEND_ONLY",
+        character_id=char_id,
+        action_type=FeedbackActionType.MANUAL_ADJUSTMENT,
+        target_session_id=session_id,
+        resource_spends=(ResourceSpendItem("lvzhun_stone", "115", 1),),
+        occurred_at="2026-11-28T11:05:00+00:00",
+    )
+    spend_fp = compute_feedback_fingerprint(spend_req)
+
+    # Build authentic d3258a8 v1 DDL: v1 tables with request_fingerprint & target_equipment_id
+    d3258a8_v1_sql = V1_INITIAL_SCHEMA_SQL.replace(
+        "    idempotency_key TEXT NOT NULL UNIQUE,\n"
+        "    character_id TEXT NOT NULL,\n"
+        "    action_type TEXT NOT NULL,\n"
+        "    attribution_mode TEXT NOT NULL,\n"
+        "    target_session_id TEXT,\n"
+        "    plan_id TEXT,\n",
+        "    idempotency_key TEXT NOT NULL UNIQUE,\n"
+        "    request_fingerprint TEXT NOT NULL DEFAULT '',\n"
+        "    character_id TEXT NOT NULL,\n"
+        "    action_type TEXT NOT NULL,\n"
+        "    attribution_mode TEXT NOT NULL,\n"
+        "    target_session_id TEXT,\n"
+        "    target_equipment_id TEXT,\n"
+        "    plan_id TEXT,\n",
+    )
+
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("PRAGMA journal_mode = WAL;")
+    conn.execute("PRAGMA foreign_keys = ON;")
+    try:
+        for stmt in _split_sql_statements(d3258a8_v1_sql):
+            conn.execute(stmt)
+        cols = {
+            str(r[1]) for r in conn.execute("PRAGMA table_info(action_feedbacks);").fetchall()
+        }
+        assert "request_fingerprint" in cols
+        assert "target_equipment_id" in cols
+
+        conn.execute(
+            "INSERT INTO schema_migrations(version, description, applied_at) VALUES (1, ?, ?);",
+            ("Initial Sprint 1.2 schema (d3258a8 v1 with feedback metadata)", now_iso),
+        )
+        for cid, cname, ver in ((char_id, "d3258a8主号", 4), (other_char_id, "d3258a8副号", 1)):
+            conn.execute(
+                "INSERT INTO characters(character_id, name, server, game_version, rule_tier, "
+                "season_phase, active_loadout_id, state_version, created_at, updated_at) "
+                "VALUES (?, ?, 'CN', '2.9.5B', 115, 'default', NULL, ?, ?, ?);",
+                (cid, cname, ver, now_iso, now_iso),
+            )
+        conn.execute(
+            "INSERT INTO equipments("
+            "equipment_id, character_id, revision_id, slot_type, weapon_subtype, rarity, name, "
+            "craft_score, origin_tier, current_tier, is_chengyin, initial_set_id, "
+            "unlocked_set_ids_json, tuned_count, is_fully_tuned, transmute_status, "
+            "transmute_history_completeness, transmuted_slot_index, "
+            "historical_transmuted_stats_json, in_game_preview_pool_json, "
+            "historical_transmute_vault_json, last_transmute_at, cooldown_evidence, "
+            "cooldown_confirmed_at, last_reset_at, reset_cooldown_evidence, reset_count, "
+            "dingyin_reforge_count, lifecycle_status, is_locked, is_protected, "
+            "graduated_for_paths_json, reserved_for_paths_json, "
+            "auto_high_potential_paths_json, created_at, updated_at"
+            ") VALUES ("
+            "?, ?, ?, 'ring', NULL, 'gold', 'd3258a8金环', 120, 115, 115, 0, 'feisun', "
+            "'[\"feisun\"]', 1, 0, 'CONFIRMED_NEVER_TRANSMUTED', 'NOT_APPLICABLE', NULL, "
+            "'[]', NULL, '[]', NULL, 'UNKNOWN', NULL, NULL, 'UNKNOWN', 0, 0, 'IN_INVENTORY', "
+            "0, 0, '[]', '[]', '[]', ?, ?);",
+            (ring_id, char_id, rev2_id, now_iso, now_iso),
+        )
+        conn.execute(
+            "INSERT INTO equipment_affixes("
+            "equipment_id, position_kind, slot_index, stat_id, value, unit, "
+            "is_transmuted, is_recommended"
+            ") VALUES (?, 'INITIAL', 0, 'min_phys_atk', 52.0, 'flat', 0, 0);",
+            (ring_id,),
+        )
+        conn.execute(
+            "INSERT INTO equipment_affixes("
+            "equipment_id, position_kind, slot_index, stat_id, value, unit, "
+            "is_transmuted, is_recommended"
+            ") VALUES (?, 'TUNED', 1, 'crit_rate', 12.5, 'percent', 0, 0);",
+            (ring_id,),
+        )
+        conn.execute(
+            "INSERT INTO equipment_revisions("
+            "revision_id, equipment_id, character_id, previous_revision_id, reason, "
+            "snapshot_payload_json, created_at"
+            ") VALUES (?, ?, ?, ?, 'TUNE_NEXT_SLOT', '{}', ?);",
+            (rev2_id, ring_id, char_id, rev1_id, now_iso),
+        )
+        conn.execute(
+            "INSERT INTO resource_balances("
+            "character_id, resource_code, tier_scope, quantity, safety_floor, updated_at"
+            ") VALUES (?, 'lvzhun_stone', '115', 7, 1, ?);",
+            (char_id, now_iso),
+        )
+        conn.execute(
+            "INSERT INTO resource_balances("
+            "character_id, resource_code, tier_scope, quantity, safety_floor, updated_at"
+            ") VALUES (?, 'lvzhun_stone', '115', 10, 0, ?);",
+            (other_char_id, now_iso),
+        )
+        conn.execute(
+            "INSERT INTO cultivation_sessions("
+            "session_id, character_id, status, goal_summary, created_at"
+            ") VALUES (?, ?, 'ACTIVE', 'd3258a8首轮', ?);",
+            (session_id, char_id, now_iso),
+        )
+        conn.execute(
+            "INSERT INTO session_budget_caps("
+            "session_id, resource_code, tier_scope, initial_budget, spent_in_session"
+            ") VALUES (?, 'lvzhun_stone', '115', 6, 3);",
+            (session_id,),
+        )
+        eq_receipt = {
+            "feedback_id": fb_eq_id,
+            "idempotency_key": "K_D3258A8_V1",
+            "character_id": char_id,
+            "recorded_session_id": session_id,
+            "attribution_mode": "EXPLICIT_SESSION",
+            "new_state_version": 3,
+            "updated_equipment_id": ring_id,
+            "new_equipment_revision_id": rev2_id,
+            "consumed_equipment_ids": [],
+            "detached_loadout_refs": [],
+            "overspent_warnings": [],
+            "invalidated_plan_ids": [],
+            "recorded_at": now_iso,
+        }
+        spend_receipt = {
+            "feedback_id": fb_spend_id,
+            "idempotency_key": "K_D3258A8_SPEND_ONLY",
+            "character_id": char_id,
+            "recorded_session_id": session_id,
+            "attribution_mode": "EXPLICIT_SESSION",
+            "new_state_version": 4,
+            "updated_equipment_id": None,
+            "new_equipment_revision_id": None,
+            "consumed_equipment_ids": [],
+            "detached_loadout_refs": [],
+            "overspent_warnings": [],
+            "invalidated_plan_ids": [],
+            "recorded_at": "2026-11-28T11:05:00+00:00",
+        }
+        conn.execute(
+            "INSERT INTO action_feedbacks("
+            "feedback_id, idempotency_key, request_fingerprint, character_id, action_type, "
+            "attribution_mode, target_session_id, target_equipment_id, plan_id, notes, "
+            "occurred_at, receipt_json, created_at"
+            ") VALUES (?, 'K_D3258A8_V1', ?, ?, 'TUNE_NEXT_SLOT', 'EXPLICIT_SESSION', "
+            "?, ?, NULL, 'd3258a8 eq feedback', ?, ?, ?);",
+            (
+                fb_eq_id,
+                orig_fp,
+                char_id,
+                session_id,
+                ring_id,
+                now_iso,
+                json.dumps(eq_receipt),
+                now_iso,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO action_feedbacks("
+            "feedback_id, idempotency_key, request_fingerprint, character_id, action_type, "
+            "attribution_mode, target_session_id, target_equipment_id, plan_id, notes, "
+            "occurred_at, receipt_json, created_at"
+            ") VALUES (?, 'K_D3258A8_SPEND_ONLY', ?, ?, 'MANUAL_ADJUSTMENT', 'EXPLICIT_SESSION', "
+            "?, NULL, NULL, 'd3258a8 spend-only', ?, ?, ?);",
+            (
+                fb_spend_id,
+                spend_fp,
+                char_id,
+                session_id,
+                "2026-11-28T11:05:00+00:00",
+                json.dumps(spend_receipt),
+                "2026-11-28T11:05:00+00:00",
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    return (
+        {
+            "char_id": char_id,
+            "other_char_id": other_char_id,
+            "ring_id": ring_id,
+            "session_id": session_id,
+            "fb_eq_id": fb_eq_id,
+            "fb_spend_id": fb_spend_id,
+        },
+        orig_req,
+        orig_fp,
+    )
+
+
+def test_real_d3258a8_v1_database_upgrade_to_v2_preserves_fingerprints_and_idempotency(
+    tmp_path: Path,
+) -> None:
+    """Real d3258a8 v1 DB (already has 2 cols) upgrades cleanly to v2 without duplicate col err."""
+    from yanyun_optimizer.domain import EquipmentStateConflictError
+
+    db_path = tmp_path / "d3258a8_v1.db"
+    backup_dir = tmp_path / "d3258a8_upgrade_backups"
+    ids, orig_req, orig_fp = _create_authentic_d3258a8_v1_database(db_path)
+    assert get_schema_version(db_path) == 1
+
+    # 1) Upgrade succeeds without duplicate-column error and creates pre_migration_v1_to_v2 snap
+    mig_res = apply_migrations(db_path, backup_dir=backup_dir)
+    assert mig_res.previous_version == 1
+    assert mig_res.current_version == LATEST_SCHEMA_VERSION
+    assert 2 in mig_res.applied_versions
+    assert mig_res.pre_migration_snapshot_path is not None
+    assert mig_res.pre_migration_snapshot_path.is_file()
+    assert "pre_migration_v1_to_v2" in mig_res.pre_migration_snapshot_path.name
+
+    # Verify index created and existing fingerprint + target_equipment_id preserved verbatim
+    live_conn = sqlite3.connect(str(db_path))
+    try:
+        idx_row = live_conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='index' "
+            "AND name='idx_action_feedbacks_char_eq';"
+        ).fetchone()
+        assert idx_row is not None
+        fb_row = live_conn.execute(
+            "SELECT request_fingerprint, target_equipment_id FROM action_feedbacks "
+            "WHERE idempotency_key = 'K_D3258A8_V1';"
+        ).fetchone()
+        assert fb_row is not None
+        assert fb_row[0] == orig_fp
+        assert fb_row[1] == ids["ring_id"]
+    finally:
+        live_conn.close()
+
+    # 2) Verify equipment, stock, budget, and feedback receipt preserved
+    repo = SqliteCharacterRepository(db_path, backup_dir=backup_dir)
+    eq = repo.get_equipment(ids["ring_id"])
+    bal = repo.get_resource_balance(ids["char_id"], "lvzhun_stone", "115")
+    sess = repo.get_active_session(ids["char_id"])
+    assert eq is not None and eq.name == "d3258a8金环" and eq.tuned_count == 1
+    assert bal is not None and bal.quantity == 7 and bal.safety_floor == 1
+    assert sess is not None
+    cap = sess.get_cap("lvzhun_stone", "115")
+    assert cap is not None and cap.initial_budget == 6 and cap.spent_in_session == 3
+
+    # 3) Retry original request returns cached receipt without duplicate stock deduction
+    replayed = repo.submit_action_feedback(orig_req)
+    assert replayed.replayed is True
+    assert replayed.feedback_id == ids["fb_eq_id"]
+    bal_after_retry = repo.get_resource_balance(ids["char_id"], "lvzhun_stone", "115")
+    assert bal_after_retry is not None and bal_after_retry.quantity == 7
+
+    # 4) Reusing key with different op hits STRICT preserved SHA-256 fingerprint conflict
+    with pytest.raises(IdempotencyConflictError) as exc_diff:
+        repo.submit_action_feedback(
+            replace(orig_req, resource_spends=(ResourceSpendItem("lvzhun_stone", "115", 3),))
+        )
+    assert exc_diff.value.code == "IDEMPOTENCY_KEY_CONFLICT_DIFFERENT_OPERATION"
+
+    with pytest.raises(IdempotencyConflictError) as exc_other:
+        repo.submit_action_feedback(
+            ActionFeedbackRequest(
+                idempotency_key="K_D3258A8_V1",
+                character_id=ids["other_char_id"],
+                action_type=FeedbackActionType.TUNE_NEXT_SLOT,
+                attribution_mode=SessionAttributionMode.OUT_OF_SESSION_BACKFILL,
+                resource_spends=(ResourceSpendItem("lvzhun_stone", "115", 2),),
+            )
+        )
+    assert exc_other.value.code == "IDEMPOTENCY_KEY_CONFLICT_OTHER_CHARACTER"
+
+    # 5) Preserved target_equipment_id blocks older delayed mutation; new feedback works
+    with pytest.raises(EquipmentStateConflictError) as exc_older:
+        repo.submit_action_feedback(
+            ActionFeedbackRequest(
+                idempotency_key="K_OLDER_THAN_D3258A8",
+                character_id=ids["char_id"],
+                action_type=FeedbackActionType.TUNE_NEXT_SLOT,
+                target_session_id=ids["session_id"],
+                target_equipment_mutation=EquipmentMutation(
+                    equipment_id=ids["ring_id"],
+                    tuned_count=1,
+                ),
+                resource_spends=(ResourceSpendItem("lvzhun_stone", "115", 1),),
+                occurred_at="2026-11-28T18:30:00+08:00",
+            )
+        )
+    assert exc_older.value.code == "DELAYED_EQUIPMENT_MUTATION_CONFLICT"
+
+    new_rec = repo.submit_action_feedback(
+        ActionFeedbackRequest(
+            idempotency_key="K_NEW_AFTER_D3258A8_UPGRADE",
+            character_id=ids["char_id"],
+            action_type=FeedbackActionType.TUNE_NEXT_SLOT,
+            target_session_id=ids["session_id"],
+            target_equipment_mutation=EquipmentMutation(
+                equipment_id=ids["ring_id"],
+                tuned_count=2,
+            ),
+            resource_spends=(ResourceSpendItem("lvzhun_stone", "115", 1),),
+            occurred_at="2026-11-29T00:20:00+00:00",
+        )
+    )
+    assert new_rec.replayed is False
+    bal_final = repo.get_resource_balance(ids["char_id"], "lvzhun_stone", "115")
+    assert bal_final is not None and bal_final.quantity == 6
+
+    # 6) Restart / repeat apply_migrations does not re-migrate or create extra snapshots
+    snaps_before = list(backup_dir.glob("*.db"))
+    second_mig = apply_migrations(db_path, backup_dir=backup_dir)
+    assert second_mig.applied_versions == ()
+    assert second_mig.pre_migration_snapshot_path is None
+    SqliteCharacterRepository(db_path, backup_dir=backup_dir)
+    assert list(backup_dir.glob("*.db")) == snaps_before
+
+
+def test_restore_d3258a8_v1_logical_json_backup_with_feedback_rows_and_reject_invalid(
+    tmp_path: Path,
+) -> None:
+    """Real d3258a8 v1 JSON backup WITH non-empty feedback rows restores cleanly into v2 DB."""
+    src_db = tmp_path / "src_d3258a8_v1.db"
+    ids, orig_req, orig_fp = _create_authentic_d3258a8_v1_database(src_db)
+    d3258a8_export = export_logical_json(src_db)
+    assert d3258a8_export["schema_version"] == 1
+    assert len(d3258a8_export["tables"]["action_feedbacks"]) == 2
+    assert "request_fingerprint" in d3258a8_export["tables"]["action_feedbacks"][0]
+    assert "target_equipment_id" in d3258a8_export["tables"]["action_feedbacks"][0]
+
+    target_db = tmp_path / "live_v2_target.db"
+    target_repo = SqliteCharacterRepository(target_db)
+    live_char = new_uuid7()
+    target_repo.save_character(Character(character_id=live_char, name="现网角色"))
+
+    # 1) Reject genuinely unknown column on d3258a8 v1 backup
+    bad_unknown = {
+        **d3258a8_export,
+        "tables": {
+            **d3258a8_export["tables"],
+            "action_feedbacks": [
+                {**d3258a8_export["tables"]["action_feedbacks"][0], "bogus_col": 42},
+                d3258a8_export["tables"]["action_feedbacks"][1],
+            ],
+        },
+    }
+    with pytest.raises(DomainError) as exc_unk:
+        restore_logical_json(target_db, bad_unknown, acknowledge_local_only=True)
+    assert exc_unk.value.code == "UNKNOWN_BACKUP_COLUMN"
+
+    # 2) Reject mixed 11-col / 13-col v1 feedback rows in the same payload
+    stripped_row = {
+        k: v
+        for k, v in d3258a8_export["tables"]["action_feedbacks"][1].items()
+        if k not in {"request_fingerprint", "target_equipment_id"}
+    }
+    bad_mixed = {
+        **d3258a8_export,
+        "tables": {
+            **d3258a8_export["tables"],
+            "action_feedbacks": [d3258a8_export["tables"]["action_feedbacks"][0], stripped_row],
+        },
+    }
+    with pytest.raises(DomainError) as exc_mix:
+        restore_logical_json(target_db, bad_mixed, acknowledge_local_only=True)
+    assert exc_mix.value.code == "INCONSISTENT_V1_BACKUP_SCHEMA"
+
+    # 3) Reject missing table and NULL NOT-NULL column on d3258a8 v1 backup
+    bad_missing = {
+        **d3258a8_export,
+        "tables": {k: v for k, v in d3258a8_export["tables"].items() if k != "equipments"},
+    }
+    with pytest.raises(DomainError) as exc_miss:
+        restore_logical_json(target_db, bad_missing, acknowledge_local_only=True)
+    assert exc_miss.value.code == "MISSING_BACKUP_TABLES"
+
+    bad_null_fp = {
+        **d3258a8_export,
+        "tables": {
+            **d3258a8_export["tables"],
+            "action_feedbacks": [
+                {**d3258a8_export["tables"]["action_feedbacks"][0], "request_fingerprint": None},
+                d3258a8_export["tables"]["action_feedbacks"][1],
+            ],
+        },
+    }
+    with pytest.raises(DomainError) as exc_null_fp:
+        restore_logical_json(target_db, bad_null_fp, acknowledge_local_only=True)
+    assert exc_null_fp.value.code == "INVALID_BACKUP_CONSTRAINTS"
+    assert target_repo.get_character(live_char) is not None
+
+    # 4) Valid d3258a8 v1 backup WITH feedback rows restores cleanly and preserves fingerprints
+    res = restore_logical_json(
+        target_db,
+        d3258a8_export,
+        acknowledge_local_only=True,
+        backup_dir=tmp_path / "d3258a8_restore_snaps",
+    )
+    assert res.pre_restore_snapshot_path is not None and res.pre_restore_snapshot_path.is_file()
+    assert get_schema_version(target_db) == LATEST_SCHEMA_VERSION
+
+    # Check preserved fingerprint and target_equipment_id in restored DB
+    check_conn = sqlite3.connect(str(target_db))
+    try:
+        fb_row = check_conn.execute(
+            "SELECT request_fingerprint, target_equipment_id FROM action_feedbacks "
+            "WHERE idempotency_key = 'K_D3258A8_V1';"
+        ).fetchone()
+        assert fb_row is not None
+        assert fb_row[0] == orig_fp
+        assert fb_row[1] == ids["ring_id"]
+    finally:
+        check_conn.close()
+
+    restored = SqliteCharacterRepository(target_db)
+    assert restored.get_character(live_char) is None
+    restored_eq = restored.get_equipment(ids["ring_id"])
+    restored_bal = restored.get_resource_balance(ids["char_id"], "lvzhun_stone", "115")
+    restored_sess = restored.get_active_session(ids["char_id"])
+    assert restored_eq is not None and restored_eq.name == "d3258a8金环"
+    assert restored_bal is not None and restored_bal.quantity == 7
+    assert restored_sess is not None
+    cap = restored_sess.get_cap("lvzhun_stone", "115")
+    assert cap is not None and cap.initial_budget == 6 and cap.spent_in_session == 3
+
+    # Old request retry returns original receipt without duplicate deduction
+    replayed = restored.submit_action_feedback(orig_req)
+    assert replayed.replayed is True
+    assert replayed.feedback_id == ids["fb_eq_id"]
+    bal_still = restored.get_resource_balance(ids["char_id"], "lvzhun_stone", "115")
+    assert bal_still is not None and bal_still.quantity == 7
+
+    # Preserved SHA-256 rejects different op on same key
+    with pytest.raises(IdempotencyConflictError) as exc_diff:
+        restored.submit_action_feedback(
+            replace(orig_req, resource_spends=(ResourceSpendItem("lvzhun_stone", "115", 4),))
+        )
+    assert exc_diff.value.code == "IDEMPOTENCY_KEY_CONFLICT_DIFFERENT_OPERATION"
+
+    # New feedback submits cleanly after restore
+    new_rec = restored.submit_action_feedback(
+        ActionFeedbackRequest(
+            idempotency_key="K_NEW_AFTER_D3258A8_RESTORE",
+            character_id=ids["char_id"],
+            action_type=FeedbackActionType.TUNE_NEXT_SLOT,
+            target_session_id=ids["session_id"],
+            target_equipment_mutation=EquipmentMutation(
+                equipment_id=ids["ring_id"],
+                tuned_count=2,
+            ),
+            resource_spends=(ResourceSpendItem("lvzhun_stone", "115", 1),),
+            occurred_at="2026-11-29T00:25:00+00:00",
+        )
+    )
+    assert new_rec.replayed is False
+    bal_final = restored.get_resource_balance(ids["char_id"], "lvzhun_stone", "115")
+    assert bal_final is not None and bal_final.quantity == 6
