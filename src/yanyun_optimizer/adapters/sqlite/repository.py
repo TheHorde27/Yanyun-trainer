@@ -1,0 +1,1900 @@
+"""SQLite repository implementing local persistence, budget sessions, and atomic feedback."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, replace
+from pathlib import Path
+from typing import Any
+
+from yanyun_optimizer.adapters.sqlite.connection import (
+    immediate_transaction,
+    open_sqlite_connection,
+)
+from yanyun_optimizer.adapters.sqlite.migrations import apply_migrations
+from yanyun_optimizer.domain.enums import (
+    AffixPositionKind,
+    BaselineMode,
+    CooldownEvidence,
+    CostQuoteSource,
+    FeedbackActionType,
+    LifecycleStatus,
+    LoadoutSlotKey,
+    PlanStatus,
+    Rarity,
+    SceneType,
+    SessionAttributionMode,
+    SessionStatus,
+    SlotType,
+    TransmuteHistoryCompleteness,
+    TransmuteStatus,
+)
+from yanyun_optimizer.domain.errors import (
+    DomainError,
+    EntityNotFoundError,
+    InsufficientResourceStockError,
+    SessionAlreadyActiveError,
+    SessionAttributionRequiredError,
+)
+from yanyun_optimizer.domain.ids import new_uuid7, utc_now_iso
+from yanyun_optimizer.domain.models import (
+    ActionCostQuote,
+    ActionFeedbackReceipt,
+    ActionFeedbackRequest,
+    AuditEvent,
+    BaseStatSnapshot,
+    Character,
+    CultivationSession,
+    DecisionPlanRecord,
+    Equipment,
+    EquipmentAffix,
+    EquipmentMutation,
+    EquipmentRevision,
+    Loadout,
+    LoadoutSlot,
+    PreviewPoolSnapshot,
+    ResourceBalance,
+    SessionBudgetCap,
+    TransmuteRecord,
+    VaultStatEntry,
+)
+from yanyun_optimizer.domain.policies import (
+    check_protected_consumption,
+    evaluate_quote_applicability,
+    is_eligible_material_candidate,
+    validate_loadout_slots,
+    validate_quote_binding_invariants,
+)
+
+
+def _json_dumps(obj: Any) -> str:
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True)
+
+
+def _equipment_to_snapshot_dict(equipment: Equipment) -> dict[str, Any]:
+    return {
+        "equipment_id": equipment.equipment_id,
+        "revision_id": equipment.revision_id,
+        "slot_type": equipment.slot_type.value,
+        "weapon_subtype": equipment.weapon_subtype,
+        "rarity": equipment.rarity.value,
+        "name": equipment.name,
+        "origin_tier": equipment.origin_tier,
+        "current_tier": equipment.current_tier,
+        "is_chengyin": equipment.is_chengyin,
+        "initial_set_id": equipment.initial_set_id,
+        "unlocked_set_ids": list(equipment.unlocked_set_ids),
+        "affixes": [asdict(a) for a in equipment.affixes],
+        "tuned_count": equipment.tuned_count,
+        "is_fully_tuned": equipment.is_fully_tuned,
+        "transmute_status": equipment.transmute_status.value,
+        "transmute_history_completeness": equipment.transmute_history_completeness.value,
+        "transmuted_slot_index": equipment.transmuted_slot_index,
+        "historical_transmuted_stats": sorted(equipment.historical_transmuted_stats),
+        "last_transmute_at": equipment.last_transmute_at,
+        "cooldown_evidence": equipment.cooldown_evidence.value,
+        "lifecycle_status": equipment.lifecycle_status.value,
+        "is_locked": equipment.is_locked,
+        "is_protected": equipment.is_protected,
+        "graduated_for_paths": list(equipment.graduated_for_paths),
+        "reserved_for_paths": list(equipment.reserved_for_paths),
+    }
+
+
+def _receipt_to_json(receipt: ActionFeedbackReceipt) -> str:
+    return _json_dumps(
+        {
+            "feedback_id": receipt.feedback_id,
+            "idempotency_key": receipt.idempotency_key,
+            "character_id": receipt.character_id,
+            "recorded_session_id": receipt.recorded_session_id,
+            "attribution_mode": receipt.attribution_mode.value,
+            "new_state_version": receipt.new_state_version,
+            "updated_equipment_id": receipt.updated_equipment_id,
+            "new_equipment_revision_id": receipt.new_equipment_revision_id,
+            "consumed_equipment_ids": list(receipt.consumed_equipment_ids),
+            "detached_loadout_refs": [dict(r) for r in receipt.detached_loadout_refs],
+            "overspent_warnings": list(receipt.overspent_warnings),
+            "invalidated_plan_ids": list(receipt.invalidated_plan_ids),
+            "recorded_at": receipt.recorded_at,
+        }
+    )
+
+
+def _receipt_from_json(raw: str, *, replayed: bool) -> ActionFeedbackReceipt:
+    data = json.loads(raw)
+    return ActionFeedbackReceipt(
+        feedback_id=str(data["feedback_id"]),
+        idempotency_key=str(data["idempotency_key"]),
+        character_id=str(data["character_id"]),
+        recorded_session_id=data["recorded_session_id"],
+        attribution_mode=SessionAttributionMode(data["attribution_mode"]),
+        new_state_version=int(data["new_state_version"]),
+        updated_equipment_id=data["updated_equipment_id"],
+        new_equipment_revision_id=data["new_equipment_revision_id"],
+        consumed_equipment_ids=tuple(data["consumed_equipment_ids"]),
+        detached_loadout_refs=tuple(dict(r) for r in data["detached_loadout_refs"]),
+        overspent_warnings=tuple(data["overspent_warnings"]),
+        invalidated_plan_ids=tuple(data["invalidated_plan_ids"]),
+        recorded_at=str(data["recorded_at"]),
+        replayed=replayed,
+    )
+
+
+class SqliteCharacterRepository:
+    """Local-first SQLite repository enforcing domain invariants and atomic transactions."""
+
+    def __init__(self, db_path: Path, *, backup_dir: Path | None = None) -> None:
+        self._db_path = db_path
+        self._backup_dir = backup_dir
+        apply_migrations(self._db_path, backup_dir=self._backup_dir)
+
+    @property
+    def db_path(self) -> Path:
+        return self._db_path
+
+    def _connect(self) -> sqlite3.Connection:
+        return open_sqlite_connection(self._db_path)
+
+    # ------------------------------------------------------------------
+    # Internal state-version & audit helpers (run inside active tx)
+    # ------------------------------------------------------------------
+
+    def _bump_state_version_and_stale_plans(
+        self, conn: sqlite3.Connection, character_id: str, now_iso: str
+    ) -> tuple[int, tuple[str, ...]]:
+        row = conn.execute(
+            "SELECT state_version FROM characters WHERE character_id = ?;",
+            (character_id,),
+        ).fetchone()
+        if row is None:
+            raise EntityNotFoundError(
+                code="CHARACTER_NOT_FOUND",
+                message=f"Character '{character_id}' does not exist.",
+            )
+        new_version = int(row["state_version"]) + 1
+        conn.execute(
+            "UPDATE characters SET state_version = ?, updated_at = ? WHERE character_id = ?;",
+            (new_version, now_iso, character_id),
+        )
+        stale_rows = conn.execute(
+            "SELECT plan_id FROM decision_plans "
+            "WHERE character_id = ? AND status = 'ACTIVE' AND state_version < ?;",
+            (character_id, new_version),
+        ).fetchall()
+        stale_ids = tuple(str(r["plan_id"]) for r in stale_rows)
+        if stale_ids:
+            conn.execute(
+                "UPDATE decision_plans SET status = 'STALE' "
+                "WHERE character_id = ? AND status = 'ACTIVE' AND state_version < ?;",
+                (character_id, new_version),
+            )
+        return new_version, stale_ids
+
+    def _append_audit_event(
+        self,
+        conn: sqlite3.Connection,
+        character_id: str,
+        event_type: str,
+        payload: Mapping[str, Any],
+        now_iso: str,
+    ) -> None:
+        conn.execute(
+            "INSERT INTO audit_events(event_id, character_id, event_type, payload_json, created_at)"
+            " VALUES (?, ?, ?, ?, ?);",
+            (new_uuid7(), character_id, event_type, _json_dumps(dict(payload)), now_iso),
+        )
+
+    def _referenced_loadout_ids_for_equipment(
+        self, conn: sqlite3.Connection, equipment_id: str
+    ) -> tuple[str, ...]:
+        rows = conn.execute(
+            "SELECT loadout_id FROM loadout_slots WHERE equipment_id = ? ORDER BY loadout_id;",
+            (equipment_id,),
+        ).fetchall()
+        return tuple(str(r["loadout_id"]) for r in rows)
+
+    # ------------------------------------------------------------------
+    # Character CRUD
+    # ------------------------------------------------------------------
+
+    def save_character(self, character: Character) -> Character:
+        conn = self._connect()
+        try:
+            with immediate_transaction(conn):
+                conn.execute(
+                    """
+                    INSERT INTO characters (
+                        character_id, name, server, game_version, rule_tier, season_phase,
+                        active_loadout_id, state_version, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(character_id) DO UPDATE SET
+                        name = excluded.name,
+                        server = excluded.server,
+                        game_version = excluded.game_version,
+                        rule_tier = excluded.rule_tier,
+                        season_phase = excluded.season_phase,
+                        active_loadout_id = excluded.active_loadout_id,
+                        state_version = excluded.state_version,
+                        updated_at = excluded.updated_at;
+                    """,
+                    (
+                        character.character_id,
+                        character.name,
+                        character.server,
+                        character.game_version,
+                        character.rule_tier,
+                        character.season_phase,
+                        character.active_loadout_id,
+                        character.state_version,
+                        character.created_at,
+                        character.updated_at,
+                    ),
+                )
+            loaded = self._get_character_in_conn(conn, character.character_id)
+            assert loaded is not None
+            return loaded
+        finally:
+            conn.close()
+
+    def _get_character_in_conn(
+        self, conn: sqlite3.Connection, character_id: str
+    ) -> Character | None:
+        row = conn.execute(
+            "SELECT * FROM characters WHERE character_id = ?;", (character_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        return Character(
+            character_id=str(row["character_id"]),
+            name=str(row["name"]),
+            server=str(row["server"]),
+            game_version=str(row["game_version"]),
+            rule_tier=int(row["rule_tier"]),
+            season_phase=str(row["season_phase"]),
+            active_loadout_id=row["active_loadout_id"],
+            state_version=int(row["state_version"]),
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+        )
+
+    def get_character(self, character_id: str) -> Character | None:
+        conn = self._connect()
+        try:
+            return self._get_character_in_conn(conn, character_id)
+        finally:
+            conn.close()
+
+    def set_active_loadout(self, character_id: str, loadout_id: str | None) -> Character:
+        conn = self._connect()
+        now_iso = utc_now_iso()
+        try:
+            with immediate_transaction(conn):
+                if loadout_id is not None:
+                    l_row = conn.execute(
+                        "SELECT character_id FROM loadouts WHERE loadout_id = ?;",
+                        (loadout_id,),
+                    ).fetchone()
+                    if l_row is None or str(l_row["character_id"]) != character_id:
+                        raise EntityNotFoundError(
+                            code="LOADOUT_NOT_FOUND",
+                            message=f"Loadout '{loadout_id}' not found for '{character_id}'.",
+                        )
+                conn.execute(
+                    "UPDATE characters SET active_loadout_id = ? WHERE character_id = ?;",
+                    (loadout_id, character_id),
+                )
+                new_ver, stale_ids = self._bump_state_version_and_stale_plans(
+                    conn, character_id, now_iso
+                )
+                self._append_audit_event(
+                    conn,
+                    character_id,
+                    "ACTIVE_LOADOUT_CHANGED",
+                    {
+                        "active_loadout_id": loadout_id,
+                        "state_version": new_ver,
+                        "invalidated_plan_ids": list(stale_ids),
+                    },
+                    now_iso,
+                )
+            updated = self._get_character_in_conn(conn, character_id)
+            assert updated is not None
+            return updated
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------
+    # Equipment CRUD & Material Pool Query
+    # ------------------------------------------------------------------
+
+    def _upsert_equipment_in_conn(
+        self,
+        conn: sqlite3.Connection,
+        equipment: Equipment,
+        *,
+        revision_reason: str | None,
+        previous_revision_id: str | None,
+        now_iso: str,
+    ) -> None:
+        preview_json = (
+            _json_dumps(
+                {
+                    "library_id": equipment.in_game_preview_pool.library_id,
+                    "candidate_stat_ids": list(equipment.in_game_preview_pool.candidate_stat_ids),
+                    "equipment_revision_id": equipment.in_game_preview_pool.equipment_revision_id,
+                    "captured_at": equipment.in_game_preview_pool.captured_at,
+                }
+            )
+            if equipment.in_game_preview_pool is not None
+            else None
+        )
+        vault_json = _json_dumps([asdict(v) for v in equipment.historical_transmute_vault])
+
+        conn.execute(
+            """
+            INSERT INTO equipments (
+                equipment_id, character_id, revision_id, slot_type, weapon_subtype, rarity,
+                name, craft_score, origin_tier, current_tier, is_chengyin, initial_set_id,
+                unlocked_set_ids_json, tuned_count, is_fully_tuned, transmute_status,
+                transmute_history_completeness, transmuted_slot_index,
+                historical_transmuted_stats_json, in_game_preview_pool_json,
+                historical_transmute_vault_json, last_transmute_at, cooldown_evidence,
+                cooldown_confirmed_at, last_reset_at, reset_cooldown_evidence, reset_count,
+                dingyin_reforge_count, lifecycle_status, is_locked, is_protected,
+                graduated_for_paths_json, reserved_for_paths_json,
+                auto_high_potential_paths_json, created_at, updated_at
+            ) VALUES (
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            )
+            ON CONFLICT(equipment_id) DO UPDATE SET
+                revision_id = excluded.revision_id,
+                slot_type = excluded.slot_type,
+                weapon_subtype = excluded.weapon_subtype,
+                rarity = excluded.rarity,
+                name = excluded.name,
+                craft_score = excluded.craft_score,
+                origin_tier = excluded.origin_tier,
+                current_tier = excluded.current_tier,
+                is_chengyin = excluded.is_chengyin,
+                initial_set_id = excluded.initial_set_id,
+                unlocked_set_ids_json = excluded.unlocked_set_ids_json,
+                tuned_count = excluded.tuned_count,
+                is_fully_tuned = excluded.is_fully_tuned,
+                transmute_status = excluded.transmute_status,
+                transmute_history_completeness = excluded.transmute_history_completeness,
+                transmuted_slot_index = excluded.transmuted_slot_index,
+                historical_transmuted_stats_json = excluded.historical_transmuted_stats_json,
+                in_game_preview_pool_json = excluded.in_game_preview_pool_json,
+                historical_transmute_vault_json = excluded.historical_transmute_vault_json,
+                last_transmute_at = excluded.last_transmute_at,
+                cooldown_evidence = excluded.cooldown_evidence,
+                cooldown_confirmed_at = excluded.cooldown_confirmed_at,
+                last_reset_at = excluded.last_reset_at,
+                reset_cooldown_evidence = excluded.reset_cooldown_evidence,
+                reset_count = excluded.reset_count,
+                dingyin_reforge_count = excluded.dingyin_reforge_count,
+                lifecycle_status = excluded.lifecycle_status,
+                is_locked = excluded.is_locked,
+                is_protected = excluded.is_protected,
+                graduated_for_paths_json = excluded.graduated_for_paths_json,
+                reserved_for_paths_json = excluded.reserved_for_paths_json,
+                auto_high_potential_paths_json = excluded.auto_high_potential_paths_json,
+                updated_at = excluded.updated_at;
+            """,
+            (
+                equipment.equipment_id,
+                equipment.character_id,
+                equipment.revision_id,
+                equipment.slot_type.value,
+                equipment.weapon_subtype,
+                equipment.rarity.value,
+                equipment.name,
+                equipment.craft_score,
+                equipment.origin_tier,
+                equipment.current_tier,
+                int(equipment.is_chengyin),
+                equipment.initial_set_id,
+                _json_dumps(list(equipment.unlocked_set_ids)),
+                equipment.tuned_count,
+                int(equipment.is_fully_tuned),
+                equipment.transmute_status.value,
+                equipment.transmute_history_completeness.value,
+                equipment.transmuted_slot_index,
+                _json_dumps(sorted(equipment.historical_transmuted_stats)),
+                preview_json,
+                vault_json,
+                equipment.last_transmute_at,
+                equipment.cooldown_evidence.value,
+                equipment.cooldown_confirmed_at,
+                equipment.last_reset_at,
+                equipment.reset_cooldown_evidence.value,
+                equipment.reset_count,
+                equipment.dingyin_reforge_count,
+                equipment.lifecycle_status.value,
+                int(equipment.is_locked),
+                int(equipment.is_protected),
+                _json_dumps(list(equipment.graduated_for_paths)),
+                _json_dumps(list(equipment.reserved_for_paths)),
+                _json_dumps(list(equipment.auto_high_potential_paths)),
+                equipment.created_at,
+                now_iso,
+            ),
+        )
+
+        conn.execute(
+            "DELETE FROM equipment_affixes WHERE equipment_id = ?;", (equipment.equipment_id,)
+        )
+        for affix in equipment.affixes:
+            conn.execute(
+                """
+                INSERT INTO equipment_affixes (
+                    equipment_id, position_kind, slot_index, stat_id, value, unit,
+                    is_transmuted, is_recommended
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    equipment.equipment_id,
+                    affix.position_kind.value,
+                    affix.slot_index,
+                    affix.stat_id,
+                    affix.value,
+                    affix.unit,
+                    int(affix.is_transmuted),
+                    int(affix.is_recommended),
+                ),
+            )
+
+        for rec in equipment.transmute_history:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO equipment_transmute_history (
+                    record_id, equipment_id, operation_type, library_id, slot_index,
+                    previous_stat_id, rolled_stat_id, rolled_value, kept, occurred_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    rec.record_id,
+                    equipment.equipment_id,
+                    rec.operation_type,
+                    rec.library_id,
+                    rec.slot_index,
+                    rec.previous_stat_id,
+                    rec.rolled_stat_id,
+                    rec.rolled_value,
+                    int(rec.kept),
+                    rec.occurred_at,
+                ),
+            )
+
+        if revision_reason is not None:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO equipment_revisions (
+                    revision_id, equipment_id, character_id, previous_revision_id,
+                    reason, snapshot_payload_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    equipment.revision_id,
+                    equipment.equipment_id,
+                    equipment.character_id,
+                    previous_revision_id,
+                    revision_reason,
+                    _json_dumps(_equipment_to_snapshot_dict(equipment)),
+                    now_iso,
+                ),
+            )
+
+    def _hydrate_equipment(self, conn: sqlite3.Connection, row: sqlite3.Row) -> Equipment:
+        eq_id = str(row["equipment_id"])
+        affix_rows = conn.execute(
+            "SELECT * FROM equipment_affixes WHERE equipment_id = ? "
+            "ORDER BY position_kind, slot_index;",
+            (eq_id,),
+        ).fetchall()
+        affixes = tuple(
+            EquipmentAffix(
+                position_kind=AffixPositionKind(r["position_kind"]),
+                slot_index=int(r["slot_index"]),
+                stat_id=str(r["stat_id"]),
+                value=float(r["value"]),
+                unit=str(r["unit"]),
+                is_transmuted=bool(r["is_transmuted"]),
+                is_recommended=bool(r["is_recommended"]),
+            )
+            for r in affix_rows
+        )
+        hist_rows = conn.execute(
+            "SELECT * FROM equipment_transmute_history WHERE equipment_id = ? "
+            "ORDER BY occurred_at, record_id;",
+            (eq_id,),
+        ).fetchall()
+        history = tuple(
+            TransmuteRecord(
+                record_id=str(r["record_id"]),
+                operation_type=str(r["operation_type"]),
+                library_id=str(r["library_id"]),
+                slot_index=int(r["slot_index"]),
+                previous_stat_id=r["previous_stat_id"],
+                rolled_stat_id=str(r["rolled_stat_id"]),
+                rolled_value=float(r["rolled_value"]),
+                kept=bool(r["kept"]),
+                occurred_at=str(r["occurred_at"]),
+            )
+            for r in hist_rows
+        )
+        preview_raw = row["in_game_preview_pool_json"]
+        preview: PreviewPoolSnapshot | None = None
+        if preview_raw is not None:
+            p = json.loads(str(preview_raw))
+            preview = PreviewPoolSnapshot(
+                library_id=str(p["library_id"]),
+                candidate_stat_ids=tuple(str(x) for x in p["candidate_stat_ids"]),
+                equipment_revision_id=str(p["equipment_revision_id"]),
+                captured_at=str(p["captured_at"]),
+            )
+        vault_raw = json.loads(str(row["historical_transmute_vault_json"]))
+        vault = tuple(
+            VaultStatEntry(
+                stat_id=str(v["stat_id"]),
+                value=float(v["value"]),
+                unit=str(v["unit"]),
+                stored_at=str(v["stored_at"]),
+            )
+            for v in vault_raw
+        )
+
+        return Equipment(
+            equipment_id=eq_id,
+            character_id=str(row["character_id"]),
+            revision_id=str(row["revision_id"]),
+            slot_type=SlotType(row["slot_type"]),
+            weapon_subtype=row["weapon_subtype"],
+            rarity=Rarity(row["rarity"]),
+            name=str(row["name"]),
+            craft_score=int(row["craft_score"]),
+            origin_tier=int(row["origin_tier"]) if row["origin_tier"] is not None else None,
+            current_tier=int(row["current_tier"]),
+            is_chengyin=bool(row["is_chengyin"]),
+            initial_set_id=row["initial_set_id"],
+            unlocked_set_ids=tuple(json.loads(str(row["unlocked_set_ids_json"]))),
+            affixes=affixes,
+            tuned_count=int(row["tuned_count"]),
+            is_fully_tuned=bool(row["is_fully_tuned"]),
+            transmute_status=TransmuteStatus(row["transmute_status"]),
+            transmute_history_completeness=TransmuteHistoryCompleteness(
+                row["transmute_history_completeness"]
+            ),
+            transmuted_slot_index=(
+                int(row["transmuted_slot_index"])
+                if row["transmuted_slot_index"] is not None
+                else None
+            ),
+            transmute_history=history,
+            historical_transmuted_stats=frozenset(
+                json.loads(str(row["historical_transmuted_stats_json"]))
+            ),
+            in_game_preview_pool=preview,
+            historical_transmute_vault=vault,
+            last_transmute_at=row["last_transmute_at"],
+            cooldown_evidence=CooldownEvidence(row["cooldown_evidence"]),
+            cooldown_confirmed_at=row["cooldown_confirmed_at"],
+            last_reset_at=row["last_reset_at"],
+            reset_cooldown_evidence=CooldownEvidence(row["reset_cooldown_evidence"]),
+            reset_count=int(row["reset_count"]),
+            dingyin_reforge_count=int(row["dingyin_reforge_count"]),
+            lifecycle_status=LifecycleStatus(row["lifecycle_status"]),
+            is_locked=bool(row["is_locked"]),
+            is_protected=bool(row["is_protected"]),
+            graduated_for_paths=tuple(json.loads(str(row["graduated_for_paths_json"]))),
+            reserved_for_paths=tuple(json.loads(str(row["reserved_for_paths_json"]))),
+            auto_high_potential_paths=tuple(
+                json.loads(str(row["auto_high_potential_paths_json"]))
+            ),
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+        )
+
+    def _get_equipment_in_conn(
+        self, conn: sqlite3.Connection, equipment_id: str
+    ) -> Equipment | None:
+        row = conn.execute(
+            "SELECT * FROM equipments WHERE equipment_id = ?;", (equipment_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        return self._hydrate_equipment(conn, row)
+
+    def save_equipment(
+        self, equipment: Equipment, *, revision_reason: str = "UPSERT_EQUIPMENT"
+    ) -> Equipment:
+        conn = self._connect()
+        now_iso = utc_now_iso()
+        try:
+            with immediate_transaction(conn):
+                existing = self._get_equipment_in_conn(conn, equipment.equipment_id)
+                prev_rev = existing.revision_id if existing is not None else None
+                self._upsert_equipment_in_conn(
+                    conn,
+                    equipment,
+                    revision_reason=revision_reason,
+                    previous_revision_id=prev_rev,
+                    now_iso=now_iso,
+                )
+                self._bump_state_version_and_stale_plans(conn, equipment.character_id, now_iso)
+                self._append_audit_event(
+                    conn,
+                    equipment.character_id,
+                    "EQUIPMENT_SAVED",
+                    {
+                        "equipment_id": equipment.equipment_id,
+                        "revision_id": equipment.revision_id,
+                        "reason": revision_reason,
+                    },
+                    now_iso,
+                )
+            saved = self._get_equipment_in_conn(conn, equipment.equipment_id)
+            assert saved is not None
+            return saved
+        finally:
+            conn.close()
+
+    def get_equipment(self, equipment_id: str) -> Equipment | None:
+        conn = self._connect()
+        try:
+            return self._get_equipment_in_conn(conn, equipment_id)
+        finally:
+            conn.close()
+
+    def list_equipments(self, character_id: str) -> tuple[Equipment, ...]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM equipments WHERE character_id = ? "
+                "ORDER BY created_at, equipment_id;",
+                (character_id,),
+            ).fetchall()
+            return tuple(self._hydrate_equipment(conn, r) for r in rows)
+        finally:
+            conn.close()
+
+    def list_equipment_revisions(self, equipment_id: str) -> tuple[EquipmentRevision, ...]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM equipment_revisions WHERE equipment_id = ? "
+                "ORDER BY created_at, revision_id;",
+                (equipment_id,),
+            ).fetchall()
+            return tuple(
+                EquipmentRevision(
+                    revision_id=str(r["revision_id"]),
+                    equipment_id=str(r["equipment_id"]),
+                    character_id=str(r["character_id"]),
+                    previous_revision_id=r["previous_revision_id"],
+                    reason=str(r["reason"]),
+                    snapshot_payload=json.loads(str(r["snapshot_payload_json"])),
+                    created_at=str(r["created_at"]),
+                )
+                for r in rows
+            )
+        finally:
+            conn.close()
+
+    def list_eligible_material_candidates(self, character_id: str) -> tuple[Equipment, ...]:
+        """Return ONLY equipment passing the unified 8-rule material contract (AC-025~027)."""
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM equipments WHERE character_id = ? "
+                "ORDER BY created_at, equipment_id;",
+                (character_id,),
+            ).fetchall()
+            eligible: list[Equipment] = []
+            for row in rows:
+                eq = self._hydrate_equipment(conn, row)
+                refs = self._referenced_loadout_ids_for_equipment(conn, eq.equipment_id)
+                if is_eligible_material_candidate(eq, refs):
+                    eligible.append(eq)
+            return tuple(eligible)
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------
+    # Loadouts & Slot-level Unlocked Set Selection (AC-029)
+    # ------------------------------------------------------------------
+
+    def _hydrate_loadout(self, conn: sqlite3.Connection, row: sqlite3.Row) -> Loadout:
+        loadout_id = str(row["loadout_id"])
+        slot_rows = conn.execute(
+            "SELECT * FROM loadout_slots WHERE loadout_id = ? ORDER BY slot_key;",
+            (loadout_id,),
+        ).fetchall()
+        slots = tuple(
+            LoadoutSlot(
+                loadout_id=loadout_id,
+                slot_key=LoadoutSlotKey(sr["slot_key"]),
+                equipment_id=str(sr["equipment_id"]),
+                selected_set_id=sr["selected_set_id"],
+            )
+            for sr in slot_rows
+        )
+        return Loadout(
+            loadout_id=loadout_id,
+            character_id=str(row["character_id"]),
+            name=str(row["name"]),
+            path_id=str(row["path_id"]),
+            sub_build_id=row["sub_build_id"],
+            martial_art_main_id=str(row["martial_art_main_id"]),
+            martial_art_sub_id=str(row["martial_art_sub_id"]),
+            scene=SceneType(row["scene"]),
+            role_priority=int(row["role_priority"]),
+            priority_weight=float(row["priority_weight"]),
+            inner_ways=tuple(json.loads(str(row["inner_ways_json"]))),
+            bow_set_type=row["bow_set_type"],
+            pinned_slots=tuple(
+                LoadoutSlotKey(k) for k in json.loads(str(row["pinned_slots_json"]))
+            ),
+            slots=slots,
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+        )
+
+    def save_loadout(self, loadout: Loadout) -> Loadout:
+        conn = self._connect()
+        now_iso = utc_now_iso()
+        try:
+            with immediate_transaction(conn):
+                eq_rows = conn.execute(
+                    "SELECT * FROM equipments WHERE character_id = ?;",
+                    (loadout.character_id,),
+                ).fetchall()
+                equipments_by_id = {
+                    str(r["equipment_id"]): self._hydrate_equipment(conn, r) for r in eq_rows
+                }
+                validate_loadout_slots(loadout.slots, equipments_by_id)
+
+                conn.execute(
+                    """
+                    INSERT INTO loadouts (
+                        loadout_id, character_id, name, path_id, sub_build_id,
+                        martial_art_main_id, martial_art_sub_id, scene, role_priority,
+                        priority_weight, inner_ways_json, bow_set_type, pinned_slots_json,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(loadout_id) DO UPDATE SET
+                        name = excluded.name,
+                        path_id = excluded.path_id,
+                        sub_build_id = excluded.sub_build_id,
+                        martial_art_main_id = excluded.martial_art_main_id,
+                        martial_art_sub_id = excluded.martial_art_sub_id,
+                        scene = excluded.scene,
+                        role_priority = excluded.role_priority,
+                        priority_weight = excluded.priority_weight,
+                        inner_ways_json = excluded.inner_ways_json,
+                        bow_set_type = excluded.bow_set_type,
+                        pinned_slots_json = excluded.pinned_slots_json,
+                        updated_at = excluded.updated_at;
+                    """,
+                    (
+                        loadout.loadout_id,
+                        loadout.character_id,
+                        loadout.name,
+                        loadout.path_id,
+                        loadout.sub_build_id,
+                        loadout.martial_art_main_id,
+                        loadout.martial_art_sub_id,
+                        loadout.scene.value,
+                        loadout.role_priority,
+                        loadout.priority_weight,
+                        _json_dumps(list(loadout.inner_ways)),
+                        loadout.bow_set_type,
+                        _json_dumps([k.value for k in loadout.pinned_slots]),
+                        loadout.created_at,
+                        now_iso,
+                    ),
+                )
+                conn.execute(
+                    "DELETE FROM loadout_slots WHERE loadout_id = ?;", (loadout.loadout_id,)
+                )
+                for slot in loadout.slots:
+                    conn.execute(
+                        "INSERT INTO loadout_slots"
+                        "(loadout_id, slot_key, equipment_id, selected_set_id) "
+                        "VALUES (?, ?, ?, ?);",
+                        (
+                            loadout.loadout_id,
+                            slot.slot_key.value,
+                            slot.equipment_id,
+                            slot.selected_set_id,
+                        ),
+                    )
+                self._bump_state_version_and_stale_plans(conn, loadout.character_id, now_iso)
+                self._append_audit_event(
+                    conn,
+                    loadout.character_id,
+                    "LOADOUT_SAVED",
+                    {"loadout_id": loadout.loadout_id, "slot_count": len(loadout.slots)},
+                    now_iso,
+                )
+            row = conn.execute(
+                "SELECT * FROM loadouts WHERE loadout_id = ?;", (loadout.loadout_id,)
+            ).fetchone()
+            assert row is not None
+            return self._hydrate_loadout(conn, row)
+        finally:
+            conn.close()
+
+    def get_loadout(self, loadout_id: str) -> Loadout | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM loadouts WHERE loadout_id = ?;", (loadout_id,)
+            ).fetchone()
+            return self._hydrate_loadout(conn, row) if row is not None else None
+        finally:
+            conn.close()
+
+    def list_loadouts(self, character_id: str) -> tuple[Loadout, ...]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM loadouts WHERE character_id = ? ORDER BY role_priority, loadout_id;",
+                (character_id,),
+            ).fetchall()
+            return tuple(self._hydrate_loadout(conn, r) for r in rows)
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------
+    # Base Stat Snapshots, Resource Balances, Sessions, Quotes, Plans
+    # ------------------------------------------------------------------
+
+    def save_base_stat_snapshot(self, snapshot: BaseStatSnapshot) -> BaseStatSnapshot:
+        conn = self._connect()
+        now_iso = utc_now_iso()
+        try:
+            with immediate_transaction(conn):
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO base_stat_snapshots (
+                        snapshot_id, character_id, mode, bound_loadout_id,
+                        observed_panel_json, derived_base_panel_json, captured_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        snapshot.snapshot_id,
+                        snapshot.character_id,
+                        snapshot.mode.value,
+                        snapshot.bound_loadout_id,
+                        _json_dumps(snapshot.observed_panel),
+                        _json_dumps(snapshot.derived_base_panel),
+                        snapshot.captured_at,
+                    ),
+                )
+                self._bump_state_version_and_stale_plans(conn, snapshot.character_id, now_iso)
+            return snapshot
+        finally:
+            conn.close()
+
+    def get_latest_base_stat_snapshot(self, character_id: str) -> BaseStatSnapshot | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM base_stat_snapshots WHERE character_id = ? "
+                "ORDER BY captured_at DESC, snapshot_id DESC LIMIT 1;",
+                (character_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            return BaseStatSnapshot(
+                snapshot_id=str(row["snapshot_id"]),
+                character_id=str(row["character_id"]),
+                mode=BaselineMode(row["mode"]),
+                bound_loadout_id=row["bound_loadout_id"],
+                observed_panel=json.loads(str(row["observed_panel_json"])),
+                derived_base_panel=json.loads(str(row["derived_base_panel_json"])),
+                captured_at=str(row["captured_at"]),
+            )
+        finally:
+            conn.close()
+
+    def set_resource_balance(self, balance: ResourceBalance) -> ResourceBalance:
+        if balance.quantity < 0 or balance.safety_floor < 0:
+            raise DomainError(
+                code="INVALID_RESOURCE_BALANCE",
+                message="Resource quantity and safety_floor must be non-negative.",
+            )
+        conn = self._connect()
+        now_iso = utc_now_iso()
+        try:
+            with immediate_transaction(conn):
+                conn.execute(
+                    """
+                    INSERT INTO resource_balances (
+                        character_id, resource_code, tier_scope, quantity, safety_floor, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(character_id, resource_code, tier_scope) DO UPDATE SET
+                        quantity = excluded.quantity,
+                        safety_floor = excluded.safety_floor,
+                        updated_at = excluded.updated_at;
+                    """,
+                    (
+                        balance.character_id,
+                        balance.resource_code,
+                        balance.tier_scope,
+                        balance.quantity,
+                        balance.safety_floor,
+                        now_iso,
+                    ),
+                )
+                self._bump_state_version_and_stale_plans(conn, balance.character_id, now_iso)
+            loaded = self.get_resource_balance(
+                balance.character_id, balance.resource_code, balance.tier_scope
+            )
+            assert loaded is not None
+            return loaded
+        finally:
+            conn.close()
+
+    def get_resource_balance(
+        self, character_id: str, resource_code: str, tier_scope: str
+    ) -> ResourceBalance | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM resource_balances "
+                "WHERE character_id = ? AND resource_code = ? AND tier_scope = ?;",
+                (character_id, resource_code, tier_scope),
+            ).fetchone()
+            if row is None:
+                return None
+            return ResourceBalance(
+                character_id=str(row["character_id"]),
+                resource_code=str(row["resource_code"]),
+                tier_scope=str(row["tier_scope"]),
+                quantity=int(row["quantity"]),
+                safety_floor=int(row["safety_floor"]),
+                updated_at=str(row["updated_at"]),
+            )
+        finally:
+            conn.close()
+
+    def list_resource_balances(self, character_id: str) -> tuple[ResourceBalance, ...]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM resource_balances WHERE character_id = ? "
+                "ORDER BY resource_code, tier_scope;",
+                (character_id,),
+            ).fetchall()
+            return tuple(
+                ResourceBalance(
+                    character_id=str(r["character_id"]),
+                    resource_code=str(r["resource_code"]),
+                    tier_scope=str(r["tier_scope"]),
+                    quantity=int(r["quantity"]),
+                    safety_floor=int(r["safety_floor"]),
+                    updated_at=str(r["updated_at"]),
+                )
+                for r in rows
+            )
+        finally:
+            conn.close()
+
+    def _hydrate_session(self, conn: sqlite3.Connection, row: sqlite3.Row) -> CultivationSession:
+        session_id = str(row["session_id"])
+        cap_rows = conn.execute(
+            "SELECT * FROM session_budget_caps WHERE session_id = ? "
+            "ORDER BY resource_code, tier_scope;",
+            (session_id,),
+        ).fetchall()
+        caps = tuple(
+            SessionBudgetCap(
+                session_id=session_id,
+                resource_code=str(c["resource_code"]),
+                tier_scope=str(c["tier_scope"]),
+                initial_budget=int(c["initial_budget"]),
+                spent_in_session=int(c["spent_in_session"]),
+            )
+            for c in cap_rows
+        )
+        return CultivationSession(
+            session_id=session_id,
+            character_id=str(row["character_id"]),
+            status=SessionStatus(row["status"]),
+            goal_summary=str(row["goal_summary"]),
+            budget_caps=caps,
+            created_at=str(row["created_at"]),
+            closed_at=row["closed_at"],
+            closed_reason=row["closed_reason"],
+        )
+
+    def open_session(
+        self,
+        *,
+        character_id: str,
+        initial_caps: Sequence[tuple[str, str, int]],
+        goal_summary: str = "",
+        session_id: str | None = None,
+        close_existing_reason: str | None = None,
+    ) -> CultivationSession:
+        """Open a new ACTIVE CultivationSession (optionally closing any prior active session)."""
+        sid = session_id or new_uuid7()
+        now_iso = utc_now_iso()
+        conn = self._connect()
+        try:
+            with immediate_transaction(conn):
+                active = conn.execute(
+                    "SELECT session_id FROM cultivation_sessions "
+                    "WHERE character_id = ? AND status = 'ACTIVE';",
+                    (character_id,),
+                ).fetchone()
+                if active is not None:
+                    if close_existing_reason is None:
+                        raise SessionAlreadyActiveError(
+                            code="SESSION_ALREADY_ACTIVE",
+                            message=(
+                                f"Character '{character_id}' already has active session "
+                                f"'{active['session_id']}'. Close it explicitly or pass "
+                                "close_existing_reason."
+                            ),
+                        )
+                    conn.execute(
+                        "UPDATE cultivation_sessions SET status = 'CLOSED', closed_at = ?, "
+                        "closed_reason = ? WHERE session_id = ?;",
+                        (now_iso, close_existing_reason, str(active["session_id"])),
+                    )
+                    self._append_audit_event(
+                        conn,
+                        character_id,
+                        "SESSION_CLOSED",
+                        {"session_id": str(active["session_id"]), "reason": close_existing_reason},
+                        now_iso,
+                    )
+
+                conn.execute(
+                    "INSERT INTO cultivation_sessions"
+                    "(session_id, character_id, status, goal_summary, created_at) "
+                    "VALUES (?, ?, 'ACTIVE', ?, ?);",
+                    (sid, character_id, goal_summary, now_iso),
+                )
+                for resource_code, tier_scope, budget in initial_caps:
+                    if budget < 0:
+                        raise DomainError(
+                            code="INVALID_BUDGET",
+                            message="initial_budget must be non-negative.",
+                        )
+                    conn.execute(
+                        "INSERT INTO session_budget_caps"
+                        "(session_id, resource_code, tier_scope, initial_budget, spent_in_session) "
+                        "VALUES (?, ?, ?, ?, 0);",
+                        (sid, resource_code, tier_scope, budget),
+                    )
+                self._bump_state_version_and_stale_plans(conn, character_id, now_iso)
+                self._append_audit_event(
+                    conn,
+                    character_id,
+                    "SESSION_OPENED",
+                    {"session_id": sid, "goal_summary": goal_summary},
+                    now_iso,
+                )
+            row = conn.execute(
+                "SELECT * FROM cultivation_sessions WHERE session_id = ?;", (sid,)
+            ).fetchone()
+            assert row is not None
+            return self._hydrate_session(conn, row)
+        finally:
+            conn.close()
+
+    def close_session(self, session_id: str, *, reason: str = "USER_CLOSED") -> CultivationSession:
+        conn = self._connect()
+        now_iso = utc_now_iso()
+        try:
+            with immediate_transaction(conn):
+                row = conn.execute(
+                    "SELECT * FROM cultivation_sessions WHERE session_id = ?;", (session_id,)
+                ).fetchone()
+                if row is None:
+                    raise EntityNotFoundError(
+                        code="SESSION_NOT_FOUND",
+                        message=f"CultivationSession '{session_id}' does not exist.",
+                    )
+                char_id = str(row["character_id"])
+                conn.execute(
+                    "UPDATE cultivation_sessions SET status = 'CLOSED', closed_at = ?, "
+                    "closed_reason = ? WHERE session_id = ?;",
+                    (now_iso, reason, session_id),
+                )
+                self._bump_state_version_and_stale_plans(conn, char_id, now_iso)
+                self._append_audit_event(
+                    conn,
+                    char_id,
+                    "SESSION_CLOSED",
+                    {"session_id": session_id, "reason": reason},
+                    now_iso,
+                )
+            updated = conn.execute(
+                "SELECT * FROM cultivation_sessions WHERE session_id = ?;", (session_id,)
+            ).fetchone()
+            assert updated is not None
+            return self._hydrate_session(conn, updated)
+        finally:
+            conn.close()
+
+    def adjust_session_budget(
+        self,
+        session_id: str,
+        *,
+        resource_code: str,
+        tier_scope: str,
+        new_initial_budget: int,
+        reason: str = "USER_ADJUSTED_BUDGET",
+    ) -> CultivationSession:
+        """Explicitly adjust initial_budget while preserving spent_in_session (AC-049)."""
+        if new_initial_budget < 0:
+            raise DomainError(
+                code="INVALID_BUDGET", message="new_initial_budget must be non-negative."
+            )
+        conn = self._connect()
+        now_iso = utc_now_iso()
+        try:
+            with immediate_transaction(conn):
+                row = conn.execute(
+                    "SELECT * FROM cultivation_sessions WHERE session_id = ?;", (session_id,)
+                ).fetchone()
+                if row is None:
+                    raise EntityNotFoundError(
+                        code="SESSION_NOT_FOUND",
+                        message=f"CultivationSession '{session_id}' does not exist.",
+                    )
+                char_id = str(row["character_id"])
+                conn.execute(
+                    """
+                    INSERT INTO session_budget_caps (
+                        session_id, resource_code, tier_scope, initial_budget, spent_in_session
+                    ) VALUES (?, ?, ?, ?, 0)
+                    ON CONFLICT(session_id, resource_code, tier_scope) DO UPDATE SET
+                        initial_budget = excluded.initial_budget;
+                    """,
+                    (session_id, resource_code, tier_scope, new_initial_budget),
+                )
+                self._bump_state_version_and_stale_plans(conn, char_id, now_iso)
+                self._append_audit_event(
+                    conn,
+                    char_id,
+                    "SESSION_BUDGET_ADJUSTED",
+                    {
+                        "session_id": session_id,
+                        "resource_code": resource_code,
+                        "tier_scope": tier_scope,
+                        "new_initial_budget": new_initial_budget,
+                        "reason": reason,
+                    },
+                    now_iso,
+                )
+            updated = conn.execute(
+                "SELECT * FROM cultivation_sessions WHERE session_id = ?;", (session_id,)
+            ).fetchone()
+            assert updated is not None
+            return self._hydrate_session(conn, updated)
+        finally:
+            conn.close()
+
+    def get_session(self, session_id: str) -> CultivationSession | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM cultivation_sessions WHERE session_id = ?;", (session_id,)
+            ).fetchone()
+            return self._hydrate_session(conn, row) if row is not None else None
+        finally:
+            conn.close()
+
+    def get_active_session(self, character_id: str) -> CultivationSession | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM cultivation_sessions "
+                "WHERE character_id = ? AND status = 'ACTIVE';",
+                (character_id,),
+            ).fetchone()
+            return self._hydrate_session(conn, row) if row is not None else None
+        finally:
+            conn.close()
+
+    def list_sessions(self, character_id: str) -> tuple[CultivationSession, ...]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM cultivation_sessions WHERE character_id = ? "
+                "ORDER BY created_at, session_id;",
+                (character_id,),
+            ).fetchall()
+            return tuple(self._hydrate_session(conn, r) for r in rows)
+        finally:
+            conn.close()
+
+    def save_cost_quote(self, quote: ActionCostQuote) -> ActionCostQuote:
+        """Persist a verified rule-table quote or entity/revision-bound player quote (AC-053)."""
+        validate_quote_binding_invariants(quote)
+        conn = self._connect()
+        now_iso = utc_now_iso()
+        try:
+            with immediate_transaction(conn):
+                if quote.equipment_id is not None:
+                    eq = self._get_equipment_in_conn(conn, quote.equipment_id)
+                    if eq is None or eq.character_id != quote.character_id:
+                        raise EntityNotFoundError(
+                            code="EQUIPMENT_NOT_FOUND",
+                            message=(
+                                f"Quoted equipment '{quote.equipment_id}' not found for "
+                                f"character '{quote.character_id}'."
+                            ),
+                        )
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO action_cost_quotes (
+                        quote_id, character_id, source, equipment_id,
+                        applicable_equipment_revision_id, rule_id, server, game_version,
+                        current_tier, rarity, slot_type, target_slot_index, operation_type,
+                        costs_json, captured_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        quote.quote_id,
+                        quote.character_id,
+                        quote.source.value,
+                        quote.equipment_id,
+                        quote.applicable_equipment_revision_id,
+                        quote.rule_id,
+                        quote.server,
+                        quote.game_version,
+                        quote.current_tier,
+                        quote.rarity.value,
+                        quote.slot_type.value,
+                        quote.target_slot_index,
+                        quote.operation_type.value,
+                        _json_dumps(quote.costs),
+                        quote.captured_at,
+                    ),
+                )
+                self._append_audit_event(
+                    conn,
+                    quote.character_id,
+                    "COST_QUOTE_SAVED",
+                    {
+                        "quote_id": quote.quote_id,
+                        "source": quote.source.value,
+                        "equipment_id": quote.equipment_id,
+                        "applicable_equipment_revision_id": quote.applicable_equipment_revision_id,
+                        "operation_type": quote.operation_type.value,
+                    },
+                    now_iso,
+                )
+            return quote
+        finally:
+            conn.close()
+
+    def list_cost_quotes(self, character_id: str) -> tuple[ActionCostQuote, ...]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM action_cost_quotes WHERE character_id = ? "
+                "ORDER BY captured_at DESC, quote_id DESC;",
+                (character_id,),
+            ).fetchall()
+            return tuple(
+                ActionCostQuote(
+                    quote_id=str(r["quote_id"]),
+                    character_id=str(r["character_id"]),
+                    source=CostQuoteSource(r["source"]),
+                    equipment_id=r["equipment_id"],
+                    applicable_equipment_revision_id=r["applicable_equipment_revision_id"],
+                    rule_id=r["rule_id"],
+                    server=str(r["server"]),
+                    game_version=str(r["game_version"]),
+                    current_tier=int(r["current_tier"]),
+                    rarity=Rarity(r["rarity"]),
+                    slot_type=SlotType(r["slot_type"]),
+                    target_slot_index=(
+                        int(r["target_slot_index"])
+                        if r["target_slot_index"] is not None
+                        else None
+                    ),
+                    operation_type=FeedbackActionType(r["operation_type"]),
+                    costs={str(k): int(v) for k, v in json.loads(str(r["costs_json"])).items()},
+                    captured_at=str(r["captured_at"]),
+                )
+                for r in rows
+            )
+        finally:
+            conn.close()
+
+    def find_applicable_cost_quote(
+        self,
+        *,
+        character_id: str,
+        equipment: Equipment,
+        server: str,
+        game_version: str,
+        operation_type: FeedbackActionType,
+        target_slot_index: int | None,
+    ) -> ActionCostQuote | None:
+        """Find the latest stored quote valid for `equipment`'s current id and revision."""
+        for quote in self.list_cost_quotes(character_id):
+            ok, _ = evaluate_quote_applicability(
+                quote,
+                equipment,
+                server=server,
+                game_version=game_version,
+                operation_type=operation_type,
+                target_slot_index=target_slot_index,
+            )
+            if ok:
+                return quote
+        return None
+
+    def save_decision_plan(self, plan: DecisionPlanRecord) -> DecisionPlanRecord:
+        conn = self._connect()
+        try:
+            with immediate_transaction(conn):
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO decision_plans (
+                        plan_id, character_id, session_id, loadout_id,
+                        state_version, status, summary, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        plan.plan_id,
+                        plan.character_id,
+                        plan.session_id,
+                        plan.loadout_id,
+                        plan.state_version,
+                        plan.status.value,
+                        plan.summary,
+                        plan.created_at,
+                    ),
+                )
+            return plan
+        finally:
+            conn.close()
+
+    def list_decision_plans(self, character_id: str) -> tuple[DecisionPlanRecord, ...]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM decision_plans WHERE character_id = ? "
+                "ORDER BY created_at, plan_id;",
+                (character_id,),
+            ).fetchall()
+            return tuple(
+                DecisionPlanRecord(
+                    plan_id=str(r["plan_id"]),
+                    character_id=str(r["character_id"]),
+                    session_id=r["session_id"],
+                    loadout_id=r["loadout_id"],
+                    state_version=int(r["state_version"]),
+                    status=PlanStatus(r["status"]),
+                    summary=str(r["summary"]),
+                    created_at=str(r["created_at"]),
+                )
+                for r in rows
+            )
+        finally:
+            conn.close()
+
+    def list_audit_events(self, character_id: str) -> tuple[AuditEvent, ...]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM audit_events WHERE character_id = ? "
+                "ORDER BY created_at, event_id;",
+                (character_id,),
+            ).fetchall()
+            return tuple(
+                AuditEvent(
+                    event_id=str(r["event_id"]),
+                    character_id=str(r["character_id"]),
+                    event_type=str(r["event_type"]),
+                    payload=json.loads(str(r["payload_json"])),
+                    created_at=str(r["created_at"]),
+                )
+                for r in rows
+            )
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------
+    # Atomic Idempotent Action Feedback (AC-020, AC-024, AC-028, AC-049, AC-051)
+    # ------------------------------------------------------------------
+
+    def _resolve_feedback_session(
+        self, conn: sqlite3.Connection, request: ActionFeedbackRequest
+    ) -> str | None:
+        if request.attribution_mode == SessionAttributionMode.OUT_OF_SESSION_BACKFILL:
+            return None
+
+        if request.target_session_id is not None:
+            row = conn.execute(
+                "SELECT session_id, character_id FROM cultivation_sessions WHERE session_id = ?;",
+                (request.target_session_id,),
+            ).fetchone()
+            if row is None or str(row["character_id"]) != request.character_id:
+                raise EntityNotFoundError(
+                    code="SESSION_NOT_FOUND",
+                    message=(
+                        f"Target session '{request.target_session_id}' not found for "
+                        f"character '{request.character_id}'."
+                    ),
+                )
+            return str(row["session_id"])
+
+        if request.plan_id is not None:
+            p_row = conn.execute(
+                "SELECT session_id, character_id FROM decision_plans WHERE plan_id = ?;",
+                (request.plan_id,),
+            ).fetchone()
+            if (
+                p_row is not None
+                and str(p_row["character_id"]) == request.character_id
+                and p_row["session_id"] is not None
+            ):
+                return str(p_row["session_id"])
+
+        if not request.resource_spends:
+            active_row = conn.execute(
+                "SELECT session_id FROM cultivation_sessions "
+                "WHERE character_id = ? AND status = 'ACTIVE';",
+                (request.character_id,),
+            ).fetchone()
+            return str(active_row["session_id"]) if active_row is not None else None
+
+        session_rows = conn.execute(
+            "SELECT session_id, status, created_at FROM cultivation_sessions "
+            "WHERE character_id = ? ORDER BY created_at, session_id;",
+            (request.character_id,),
+        ).fetchall()
+        candidate_ids = tuple(str(r["session_id"]) for r in session_rows)
+        active_rows = [r for r in session_rows if str(r["status"]) == "ACTIVE"]
+        active_id = str(active_rows[0]["session_id"]) if active_rows else None
+
+        # Require explicit player choice whenever session ownership is ambiguous (AC-051):
+        # multiple rounds exist, no active round exists, or occurred_at predates the active round.
+        if len(session_rows) != 1 or not active_rows:
+            raise SessionAttributionRequiredError(
+                message=(
+                    "Cannot automatically determine which cultivation session owns this spend. "
+                    "Specify target_session_id explicitly or choose OUT_OF_SESSION_BACKFILL."
+                ),
+                candidate_session_ids=candidate_ids,
+                active_session_id=active_id,
+            )
+
+        only_session = active_rows[0]
+        if request.occurred_at < str(only_session["created_at"]):
+            raise SessionAttributionRequiredError(
+                message=(
+                    "Feedback occurred_at predates the active cultivation session; "
+                    "explicitly confirm target_session_id or OUT_OF_SESSION_BACKFILL."
+                ),
+                candidate_session_ids=candidate_ids,
+                active_session_id=active_id,
+            )
+        return str(only_session["session_id"])
+
+    def _apply_equipment_mutation(
+        self, equipment: Equipment, mutation: EquipmentMutation, now_iso: str
+    ) -> Equipment:
+        new_rev_id = new_uuid7()
+        unlocked = list(equipment.unlocked_set_ids)
+        for set_id in mutation.add_unlocked_set_ids:
+            if set_id not in unlocked:
+                unlocked.append(set_id)
+
+        history = list(equipment.transmute_history)
+        if mutation.append_transmute_record is not None:
+            history.append(mutation.append_transmute_record)
+
+        hist_stats = set(equipment.historical_transmuted_stats)
+        hist_stats.update(mutation.add_historical_transmuted_stats)
+
+        return Equipment(
+            equipment_id=equipment.equipment_id,
+            character_id=equipment.character_id,
+            revision_id=new_rev_id,
+            slot_type=equipment.slot_type,
+            weapon_subtype=equipment.weapon_subtype,
+            rarity=equipment.rarity,
+            name=equipment.name,
+            craft_score=equipment.craft_score,
+            origin_tier=equipment.origin_tier,
+            current_tier=(
+                mutation.current_tier
+                if mutation.current_tier is not None
+                else equipment.current_tier
+            ),
+            is_chengyin=(
+                mutation.is_chengyin
+                if mutation.is_chengyin is not None
+                else equipment.is_chengyin
+            ),
+            initial_set_id=equipment.initial_set_id,
+            unlocked_set_ids=tuple(unlocked),
+            affixes=(
+                mutation.new_affixes if mutation.new_affixes is not None else equipment.affixes
+            ),
+            tuned_count=(
+                mutation.tuned_count
+                if mutation.tuned_count is not None
+                else equipment.tuned_count
+            ),
+            is_fully_tuned=(
+                mutation.is_fully_tuned
+                if mutation.is_fully_tuned is not None
+                else equipment.is_fully_tuned
+            ),
+            transmute_status=(
+                mutation.transmute_status
+                if mutation.transmute_status is not None
+                else equipment.transmute_status
+            ),
+            transmute_history_completeness=(
+                mutation.transmute_history_completeness
+                if mutation.transmute_history_completeness is not None
+                else equipment.transmute_history_completeness
+            ),
+            transmuted_slot_index=(
+                mutation.transmuted_slot_index
+                if mutation.transmuted_slot_index is not None
+                else equipment.transmuted_slot_index
+            ),
+            transmute_history=tuple(history),
+            historical_transmuted_stats=frozenset(hist_stats),
+            in_game_preview_pool=(
+                None if mutation.clear_preview_pool else equipment.in_game_preview_pool
+            ),
+            historical_transmute_vault=equipment.historical_transmute_vault,
+            last_transmute_at=(
+                mutation.last_transmute_at
+                if mutation.last_transmute_at is not None
+                else equipment.last_transmute_at
+            ),
+            cooldown_evidence=(
+                mutation.cooldown_evidence
+                if mutation.cooldown_evidence is not None
+                else equipment.cooldown_evidence
+            ),
+            cooldown_confirmed_at=equipment.cooldown_confirmed_at,
+            last_reset_at=(
+                mutation.last_reset_at
+                if mutation.last_reset_at is not None
+                else equipment.last_reset_at
+            ),
+            reset_cooldown_evidence=(
+                mutation.reset_cooldown_evidence
+                if mutation.reset_cooldown_evidence is not None
+                else equipment.reset_cooldown_evidence
+            ),
+            reset_count=equipment.reset_count + mutation.increment_reset_count,
+            dingyin_reforge_count=(
+                equipment.dingyin_reforge_count + mutation.increment_dingyin_reforge_count
+            ),
+            lifecycle_status=equipment.lifecycle_status,
+            is_locked=equipment.is_locked,
+            is_protected=equipment.is_protected,
+            graduated_for_paths=equipment.graduated_for_paths,
+            reserved_for_paths=equipment.reserved_for_paths,
+            auto_high_potential_paths=equipment.auto_high_potential_paths,
+            created_at=equipment.created_at,
+            updated_at=now_iso,
+        )
+
+    def submit_action_feedback(
+        self,
+        request: ActionFeedbackRequest,
+        *,
+        _before_commit_hook: Callable[[], None] | None = None,
+    ) -> ActionFeedbackReceipt:
+        """Execute an atomic, idempotent feedback transaction in SQLite (BEGIN IMMEDIATE).
+
+        Updates equipment revision, resource stock, target session cumulative spend,
+        audit log, state_version, and plan STALE invalidation in a single transaction.
+        """
+        if not request.idempotency_key.strip():
+            raise DomainError(
+                code="MISSING_IDEMPOTENCY_KEY",
+                message="idempotency_key must be a non-empty string.",
+            )
+
+        conn = self._connect()
+        now_iso = utc_now_iso()
+        try:
+            with immediate_transaction(conn):
+                # 1. Idempotency check (AC-024, AC-049)
+                existing_fb = conn.execute(
+                    "SELECT receipt_json FROM action_feedbacks WHERE idempotency_key = ?;",
+                    (request.idempotency_key,),
+                ).fetchone()
+                if existing_fb is not None:
+                    return _receipt_from_json(str(existing_fb["receipt_json"]), replayed=True)
+
+                if self._get_character_in_conn(conn, request.character_id) is None:
+                    raise EntityNotFoundError(
+                        code="CHARACTER_NOT_FOUND",
+                        message=f"Character '{request.character_id}' does not exist.",
+                    )
+
+                # 2. Resolve session attribution (AC-051)
+                resolved_session_id = self._resolve_feedback_session(conn, request)
+
+                # 3. Apply target equipment mutation if present
+                updated_eq_id: str | None = None
+                new_eq_rev_id: str | None = None
+                if request.target_equipment_mutation is not None:
+                    mut = request.target_equipment_mutation
+                    target_eq = self._get_equipment_in_conn(conn, mut.equipment_id)
+                    if target_eq is None or target_eq.character_id != request.character_id:
+                        raise EntityNotFoundError(
+                            code="EQUIPMENT_NOT_FOUND",
+                            message=f"Target equipment '{mut.equipment_id}' not found.",
+                        )
+                    prev_rev = target_eq.revision_id
+                    mutated_eq = self._apply_equipment_mutation(target_eq, mut, now_iso)
+                    self._upsert_equipment_in_conn(
+                        conn,
+                        mutated_eq,
+                        revision_reason=request.action_type.value,
+                        previous_revision_id=prev_rev,
+                        now_iso=now_iso,
+                    )
+                    updated_eq_id = mutated_eq.equipment_id
+                    new_eq_rev_id = mutated_eq.revision_id
+
+                # 4. Truthfully record consumed/dismantled equipment (AC-028)
+                consumed_ids: list[str] = []
+                detached_refs: list[dict[str, str]] = []
+                for consumed in request.consumed_equipments:
+                    if consumed.target_lifecycle not in {
+                        LifecycleStatus.CONSUMED_AS_MATERIAL,
+                        LifecycleStatus.DISMANTLED,
+                    }:
+                        raise DomainError(
+                            code="INVALID_CONSUMPTION_LIFECYCLE",
+                            message=(
+                                "Consumed equipment target_lifecycle must be "
+                                "CONSUMED_AS_MATERIAL or DISMANTLED."
+                            ),
+                        )
+                    c_eq = self._get_equipment_in_conn(conn, consumed.equipment_id)
+                    if c_eq is None or c_eq.character_id != request.character_id:
+                        raise EntityNotFoundError(
+                            code="EQUIPMENT_NOT_FOUND",
+                            message=f"Consumed equipment '{consumed.equipment_id}' not found.",
+                        )
+                    ref_loadouts = self._referenced_loadout_ids_for_equipment(
+                        conn, c_eq.equipment_id
+                    )
+                    overridden = check_protected_consumption(
+                        c_eq,
+                        ref_loadouts,
+                        force_record_protected_consumption=(
+                            consumed.force_record_protected_consumption
+                        ),
+                    )
+                    # Detach from all referencing loadouts cleanly
+                    slot_rows = conn.execute(
+                        "SELECT loadout_id, slot_key FROM loadout_slots WHERE equipment_id = ? "
+                        "ORDER BY loadout_id, slot_key;",
+                        (c_eq.equipment_id,),
+                    ).fetchall()
+                    for sr in slot_rows:
+                        detached_refs.append(
+                            {
+                                "equipment_id": c_eq.equipment_id,
+                                "loadout_id": str(sr["loadout_id"]),
+                                "slot_key": str(sr["slot_key"]),
+                            }
+                        )
+                    conn.execute(
+                        "DELETE FROM loadout_slots WHERE equipment_id = ?;",
+                        (c_eq.equipment_id,),
+                    )
+                    prev_rev = c_eq.revision_id
+                    updated_c_eq = replace(
+                        c_eq,
+                        revision_id=new_uuid7(),
+                        lifecycle_status=consumed.target_lifecycle,
+                        updated_at=now_iso,
+                    )
+                    self._upsert_equipment_in_conn(
+                        conn,
+                        updated_c_eq,
+                        revision_reason=consumed.target_lifecycle.value,
+                        previous_revision_id=prev_rev,
+                        now_iso=now_iso,
+                    )
+                    consumed_ids.append(c_eq.equipment_id)
+                    if overridden:
+                        self._append_audit_event(
+                            conn,
+                            request.character_id,
+                            "PROTECTED_ASSET_CONSUMPTION_RECORDED",
+                            {
+                                "equipment_id": c_eq.equipment_id,
+                                "target_lifecycle": consumed.target_lifecycle.value,
+                                "overridden_protections": list(overridden),
+                                "detached_loadouts": list(ref_loadouts),
+                            },
+                            now_iso,
+                        )
+
+                # 5. Deduct actual inventory stock and book spend to resolved session (AC-049/051)
+                overspent_warnings: list[str] = []
+                for spend in request.resource_spends:
+                    if spend.amount < 0:
+                        raise DomainError(
+                            code="INVALID_RESOURCE_SPEND",
+                            message="Resource spend amount must be non-negative.",
+                        )
+                    if spend.amount == 0:
+                        continue
+                    bal_row = conn.execute(
+                        "SELECT quantity FROM resource_balances "
+                        "WHERE character_id = ? AND resource_code = ? AND tier_scope = ?;",
+                        (request.character_id, spend.resource_code, spend.tier_scope),
+                    ).fetchone()
+                    current_qty = int(bal_row["quantity"]) if bal_row is not None else 0
+                    if current_qty < spend.amount:
+                        raise InsufficientResourceStockError(
+                            resource_code=spend.resource_code,
+                            tier_scope=spend.tier_scope,
+                            available=current_qty,
+                            required=spend.amount,
+                        )
+                    conn.execute(
+                        "UPDATE resource_balances SET quantity = quantity - ?, updated_at = ? "
+                        "WHERE character_id = ? AND resource_code = ? AND tier_scope = ?;",
+                        (
+                            spend.amount,
+                            now_iso,
+                            request.character_id,
+                            spend.resource_code,
+                            spend.tier_scope,
+                        ),
+                    )
+
+                    if resolved_session_id is not None:
+                        cap_row = conn.execute(
+                            "SELECT initial_budget, spent_in_session FROM session_budget_caps "
+                            "WHERE session_id = ? AND resource_code = ? AND tier_scope = ?;",
+                            (resolved_session_id, spend.resource_code, spend.tier_scope),
+                        ).fetchone()
+                        if cap_row is None:
+                            new_spent = spend.amount
+                            initial_budget = 0
+                            conn.execute(
+                                "INSERT INTO session_budget_caps "
+                                "(session_id, resource_code, tier_scope, "
+                                "initial_budget, spent_in_session) "
+                                "VALUES (?, ?, ?, 0, ?);",
+                                (
+                                    resolved_session_id,
+                                    spend.resource_code,
+                                    spend.tier_scope,
+                                    new_spent,
+                                ),
+                            )
+                        else:
+                            initial_budget = int(cap_row["initial_budget"])
+                            new_spent = int(cap_row["spent_in_session"]) + spend.amount
+                            conn.execute(
+                                "UPDATE session_budget_caps SET spent_in_session = ? "
+                                "WHERE session_id = ? AND resource_code = ? AND tier_scope = ?;",
+                                (
+                                    new_spent,
+                                    resolved_session_id,
+                                    spend.resource_code,
+                                    spend.tier_scope,
+                                ),
+                            )
+                        if new_spent > initial_budget:
+                            overspent_warnings.append(
+                                f"Session '{resolved_session_id}' overspent "
+                                f"'{spend.resource_code}' ({spend.tier_scope}): "
+                                f"spent={new_spent} > initial_budget={initial_budget}."
+                            )
+
+                # 6. Bump state_version, mark old plans STALE, write audit & idempotency receipt
+                new_ver, stale_ids = self._bump_state_version_and_stale_plans(
+                    conn, request.character_id, now_iso
+                )
+                feedback_id = new_uuid7()
+                receipt = ActionFeedbackReceipt(
+                    feedback_id=feedback_id,
+                    idempotency_key=request.idempotency_key,
+                    character_id=request.character_id,
+                    recorded_session_id=resolved_session_id,
+                    attribution_mode=request.attribution_mode,
+                    new_state_version=new_ver,
+                    updated_equipment_id=updated_eq_id,
+                    new_equipment_revision_id=new_eq_rev_id,
+                    consumed_equipment_ids=tuple(consumed_ids),
+                    detached_loadout_refs=tuple(detached_refs),
+                    overspent_warnings=tuple(overspent_warnings),
+                    invalidated_plan_ids=stale_ids,
+                    recorded_at=now_iso,
+                    replayed=False,
+                )
+                self._append_audit_event(
+                    conn,
+                    request.character_id,
+                    "ACTION_FEEDBACK_RECORDED",
+                    {
+                        "feedback_id": feedback_id,
+                        "idempotency_key": request.idempotency_key,
+                        "action_type": request.action_type.value,
+                        "recorded_session_id": resolved_session_id,
+                        "attribution_mode": request.attribution_mode.value,
+                        "updated_equipment_id": updated_eq_id,
+                        "consumed_equipment_ids": consumed_ids,
+                        "resource_spends": [asdict(s) for s in request.resource_spends],
+                        "overspent_warnings": overspent_warnings,
+                        "new_state_version": new_ver,
+                        "invalidated_plan_ids": list(stale_ids),
+                    },
+                    now_iso,
+                )
+                conn.execute(
+                    """
+                    INSERT INTO action_feedbacks (
+                        feedback_id, idempotency_key, character_id, action_type,
+                        attribution_mode, target_session_id, plan_id, notes,
+                        occurred_at, receipt_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        feedback_id,
+                        request.idempotency_key,
+                        request.character_id,
+                        request.action_type.value,
+                        request.attribution_mode.value,
+                        resolved_session_id,
+                        request.plan_id,
+                        request.notes,
+                        request.occurred_at,
+                        _receipt_to_json(receipt),
+                        now_iso,
+                    ),
+                )
+                if _before_commit_hook is not None:
+                    _before_commit_hook()
+
+                return receipt
+        finally:
+            conn.close()

@@ -1,0 +1,311 @@
+"""Single-source-of-truth domain policies and invariants (zero external dependencies)."""
+
+from __future__ import annotations
+
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
+
+from yanyun_optimizer.domain.enums import (
+    SET_BEARING_SLOT_TYPES,
+    SLOT_TYPE_BY_LOADOUT_KEY,
+    CostQuoteSource,
+    FeedbackActionType,
+    LifecycleStatus,
+    SlotType,
+)
+from yanyun_optimizer.domain.errors import (
+    DomainError,
+    DuplicateLoadoutEquipmentError,
+    EntityNotFoundError,
+    InvalidEquipmentLifecycleError,
+    InvalidSetSelectionError,
+    ProtectedAssetConsumptionError,
+    QuoteBindingError,
+)
+from yanyun_optimizer.domain.models import (
+    ActionCostQuote,
+    Character,
+    Equipment,
+    Loadout,
+    LoadoutSlot,
+    ResourceBalance,
+    SessionBudgetCap,
+)
+
+
+@dataclass(frozen=True)
+class MaterialEligibilityResult:
+    """Outcome of evaluating the unified 8-rule material candidate contract."""
+
+    eligible: bool
+    blocking_reasons: tuple[str, ...]
+
+
+def evaluate_material_eligibility(
+    equipment: Equipment,
+    referenced_loadout_ids: Collection[str],
+) -> MaterialEligibilityResult:
+    """Single source of truth for the 8-rule system recommendation material contract.
+
+    An item may ONLY be recommended as consumable fodder/material when ALL 8 rules pass.
+    Graduated or explicitly reserved items are NEVER eligible even if unequipped,
+    unreferenced, path-switched, or target-path ROI is unknown (AC-025 ~ AC-027).
+    """
+    reasons: list[str] = []
+
+    if equipment.lifecycle_status != LifecycleStatus.IN_INVENTORY:
+        reasons.append(f"LIFECYCLE_NOT_IN_INVENTORY:{equipment.lifecycle_status.value}")
+    if equipment.is_locked:
+        reasons.append("IS_LOCKED")
+    if equipment.is_protected:
+        reasons.append("IS_PROTECTED")
+    if len(equipment.graduated_for_paths) > 0:
+        reasons.append(f"GRADUATED_FOR_PATHS:{','.join(equipment.graduated_for_paths)}")
+    if len(equipment.reserved_for_paths) > 0:
+        reasons.append(f"RESERVED_FOR_PATHS:{','.join(equipment.reserved_for_paths)}")
+    if len(referenced_loadout_ids) > 0:
+        reasons.append(f"REFERENCED_BY_LOADOUTS:{','.join(sorted(referenced_loadout_ids))}")
+    if len(equipment.auto_high_potential_paths) > 0:
+        reasons.append(
+            f"AUTO_HIGH_POTENTIAL_PATHS:{','.join(equipment.auto_high_potential_paths)}"
+        )
+    if equipment.slot_type in {SlotType.BOW, SlotType.THUMB_RING}:
+        reasons.append(f"EXCLUDED_AUXILIARY_SLOT:{equipment.slot_type.value}")
+
+    return MaterialEligibilityResult(
+        eligible=len(reasons) == 0,
+        blocking_reasons=tuple(reasons),
+    )
+
+
+def is_eligible_material_candidate(
+    equipment: Equipment,
+    referenced_loadout_ids: Collection[str],
+) -> bool:
+    """Boolean predicate for the unified 8-rule material candidate contract."""
+    return evaluate_material_eligibility(equipment, referenced_loadout_ids).eligible
+
+
+def check_protected_consumption(
+    equipment: Equipment,
+    referenced_loadout_ids: Collection[str],
+    *,
+    force_record_protected_consumption: bool,
+) -> tuple[str, ...]:
+    """Validate truthful feedback recording of consuming/dismantling an equipment item.
+
+    Distinct from recommendation filtering (AC-028): if the item carries any protection
+    flag or loadout reference and `force_record_protected_consumption` is False, raises
+    `ProtectedAssetConsumptionError` so the user must explicitly confirm it already
+    happened in-game. When confirmed, returns the overridden protection reasons for audit.
+    """
+    if equipment.lifecycle_status != LifecycleStatus.IN_INVENTORY:
+        raise InvalidEquipmentLifecycleError(
+            code="EQUIPMENT_NOT_IN_INVENTORY",
+            message=(
+                f"Equipment '{equipment.equipment_id}' has lifecycle "
+                f"'{equipment.lifecycle_status.value}' and cannot be consumed/dismantled again."
+            ),
+            details={
+                "equipment_id": equipment.equipment_id,
+                "lifecycle_status": equipment.lifecycle_status.value,
+            },
+        )
+
+    reasons: list[str] = []
+    if equipment.is_locked:
+        reasons.append("IS_LOCKED")
+    if equipment.is_protected:
+        reasons.append("IS_PROTECTED")
+    if equipment.graduated_for_paths:
+        reasons.append(f"GRADUATED_FOR_PATHS:{','.join(equipment.graduated_for_paths)}")
+    if equipment.reserved_for_paths:
+        reasons.append(f"RESERVED_FOR_PATHS:{','.join(equipment.reserved_for_paths)}")
+    if referenced_loadout_ids:
+        reasons.append(f"REFERENCED_BY_LOADOUTS:{','.join(sorted(referenced_loadout_ids))}")
+
+    if reasons and not force_record_protected_consumption:
+        raise ProtectedAssetConsumptionError(
+            equipment_id=equipment.equipment_id,
+            protection_reasons=tuple(reasons),
+            referenced_loadout_ids=tuple(sorted(referenced_loadout_ids)),
+        )
+    return tuple(reasons)
+
+
+def validate_loadout_slots(
+    slots: Sequence[LoadoutSlot],
+    equipments_by_id: Mapping[str, Equipment],
+) -> None:
+    """Enforce loadout invariants: unique slot_key, unique equipment_id, lifecycle, unlocked set."""
+    seen_slot_keys: set[str] = set()
+    seen_equipment_ids: set[str] = set()
+
+    for slot in slots:
+        key_val = slot.slot_key.value
+        if key_val in seen_slot_keys:
+            raise DomainError(
+                code="DUPLICATE_LOADOUT_SLOT_KEY",
+                message=f"Duplicate slot_key '{key_val}' in loadout '{slot.loadout_id}'.",
+            )
+        seen_slot_keys.add(key_val)
+
+        if slot.equipment_id in seen_equipment_ids:
+            raise DuplicateLoadoutEquipmentError(
+                code="DUPLICATE_LOADOUT_EQUIPMENT",
+                message=(
+                    f"Equipment '{slot.equipment_id}' cannot be equipped in multiple slots of "
+                    f"loadout '{slot.loadout_id}'."
+                ),
+                details={"loadout_id": slot.loadout_id, "equipment_id": slot.equipment_id},
+            )
+        seen_equipment_ids.add(slot.equipment_id)
+
+        equipment = equipments_by_id.get(slot.equipment_id)
+        if equipment is None:
+            raise EntityNotFoundError(
+                code="EQUIPMENT_NOT_FOUND",
+                message=f"Equipment '{slot.equipment_id}' does not exist.",
+            )
+
+        if equipment.lifecycle_status != LifecycleStatus.IN_INVENTORY:
+            raise InvalidEquipmentLifecycleError(
+                code="EQUIPMENT_NOT_EQUIPPABLE",
+                message=(
+                    f"Equipment '{equipment.equipment_id}' has lifecycle "
+                    f"'{equipment.lifecycle_status.value}' and cannot be equipped."
+                ),
+                details={
+                    "equipment_id": equipment.equipment_id,
+                    "lifecycle_status": equipment.lifecycle_status.value,
+                },
+            )
+
+        expected_slot_type = SLOT_TYPE_BY_LOADOUT_KEY[slot.slot_key]
+        if equipment.slot_type != expected_slot_type:
+            raise DomainError(
+                code="SLOT_TYPE_MISMATCH",
+                message=(
+                    f"Slot '{key_val}' expects equipment slot_type '{expected_slot_type.value}', "
+                    f"got '{equipment.slot_type.value}'."
+                ),
+            )
+
+        if equipment.slot_type in SET_BEARING_SLOT_TYPES:
+            if (
+                slot.selected_set_id is not None
+                and slot.selected_set_id not in equipment.unlocked_set_ids
+            ):
+                raise InvalidSetSelectionError(
+                    code="SET_NOT_UNLOCKED",
+                    message=(
+                        f"Set '{slot.selected_set_id}' is not unlocked on equipment "
+                        f"'{equipment.equipment_id}' "
+                        f"(unlocked: {list(equipment.unlocked_set_ids)})."
+                    ),
+                    details={
+                        "equipment_id": equipment.equipment_id,
+                        "selected_set_id": slot.selected_set_id,
+                        "unlocked_set_ids": list(equipment.unlocked_set_ids),
+                    },
+                )
+        elif slot.selected_set_id is not None:
+            raise InvalidSetSelectionError(
+                code="AUXILIARY_SLOT_CANNOT_SELECT_SET",
+                message=(
+                    f"Auxiliary slot '{key_val}' does not participate in unlocked set switching."
+                ),
+            )
+
+
+def active_equipped_equipments(
+    character: Character,
+    loadouts_by_id: Mapping[str, Loadout],
+    equipments_by_id: Mapping[str, Equipment],
+) -> tuple[Equipment, ...]:
+    """Return ONLY equipment actively worn in `character.active_loadout_id` (AC-003).
+
+    Unequipped items (even if marked graduated) are never included in active equipment.
+    """
+    if character.active_loadout_id is None:
+        return ()
+    loadout = loadouts_by_id.get(character.active_loadout_id)
+    if loadout is None:
+        return ()
+    result: list[Equipment] = []
+    for slot in loadout.slots:
+        eq = equipments_by_id.get(slot.equipment_id)
+        if eq is not None and eq.lifecycle_status == LifecycleStatus.IN_INVENTORY:
+            result.append(eq)
+    return tuple(result)
+
+
+def effective_available_resource(
+    balance: ResourceBalance,
+    budget_cap: SessionBudgetCap | None,
+) -> int:
+    """Compute effective spendable resource under stock, safety_floor, and session budget."""
+    stock_available = max(0, balance.quantity - balance.safety_floor)
+    if budget_cap is None:
+        return stock_available
+    return min(stock_available, budget_cap.remaining_budget)
+
+
+def validate_quote_binding_invariants(quote: ActionCostQuote) -> None:
+    """Validate structural binding invariants before persisting an ActionCostQuote."""
+    if not quote.costs or any(amount < 0 for amount in quote.costs.values()):
+        raise QuoteBindingError(
+            code="INVALID_QUOTE_COSTS",
+            message="ActionCostQuote must provide non-empty non-negative costs.",
+        )
+    if quote.source == CostQuoteSource.PLAYER_CONFIRMED_IN_GAME_QUOTE:
+        if not quote.equipment_id or not quote.applicable_equipment_revision_id:
+            raise QuoteBindingError(
+                code="PLAYER_QUOTE_MISSING_EQUIPMENT_BINDING",
+                message=(
+                    "PLAYER_CONFIRMED_IN_GAME_QUOTE must bind to both equipment_id and "
+                    "applicable_equipment_revision_id (AC-053)."
+                ),
+            )
+    elif quote.source == CostQuoteSource.VERIFIED_RULE_TABLE and not quote.rule_id:
+        raise QuoteBindingError(
+            code="RULE_TABLE_QUOTE_MISSING_RULE_ID",
+            message="VERIFIED_RULE_TABLE quote must specify rule_id.",
+        )
+
+
+def evaluate_quote_applicability(
+    quote: ActionCostQuote,
+    equipment: Equipment,
+    *,
+    server: str,
+    game_version: str,
+    operation_type: FeedbackActionType,
+    target_slot_index: int | None,
+) -> tuple[bool, str | None]:
+    """Check whether a stored quote applies to an equipment's current state (AC-053).
+
+    - PLAYER_CONFIRMED_IN_GAME_QUOTE requires exact equipment_id AND current revision_id match.
+    - VERIFIED_RULE_TABLE matches globally by (server, version, tier, rarity, slot, target_slot).
+    """
+    if quote.server.upper() != server.upper() or quote.game_version != game_version:
+        return False, "QUOTE_VERSION_MISMATCH"
+    if quote.operation_type != operation_type:
+        return False, "QUOTE_OPERATION_MISMATCH"
+    if quote.target_slot_index != target_slot_index:
+        return False, "QUOTE_TARGET_SLOT_MISMATCH"
+
+    if quote.source == CostQuoteSource.PLAYER_CONFIRMED_IN_GAME_QUOTE:
+        if quote.equipment_id != equipment.equipment_id:
+            return False, "QUOTE_EQUIPMENT_ID_MISMATCH"
+        if quote.applicable_equipment_revision_id != equipment.revision_id:
+            return False, "BLOCKED_COST_QUOTE_STALE"
+        return True, None
+
+    if (
+        quote.current_tier != equipment.current_tier
+        or quote.rarity != equipment.rarity
+        or quote.slot_type != equipment.slot_type
+    ):
+        return False, "RULE_QUOTE_SPEC_MISMATCH"
+    return True, None

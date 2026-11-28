@@ -1,7 +1,7 @@
-# 分阶段开发计划与任务清单（Phase 1 · Sprint 1.1 实施中）
+# 分阶段开发计划与任务清单（Phase 1 · Sprint 1.2 实施中）
 
 > - **开发纪律**：严格遵循 SDD 模式——每个 Phase/Sprint 结束均须通过自动化测试门禁、提交阶段总结报告并经外部复审确认后，方可进入下一阶段。
-> - **Phase 0 审核结论与当前授权范围**：Phase 0 v3（基线 `dc7e2c3`）已获**有条件通过**；当前外部审核**仅授权实施 Phase 1 / Sprint 1.1**（工程骨架、版本化规则 Schema 与校验入口、全流派配置骨架、合成测试与开源声明，并随本轮补录 `AC-051` ~ `AC-053` 三条后续验收契约）。**Sprint 1.2 及之后的业务实现另行审核放行；真实游戏材料消耗建议仍以实机样本验收为放行条件。**
+> - **审核与当前授权范围**：Phase 0 v3（`dc7e2c3`）已获有条件通过；**Sprint 1.1（`91fa05d`）已通过外部复审**；当前外部审核**授权实施 Phase 1 / Sprint 1.2**（领域模型、统一素材保护判定、SQLite WAL 持久化/迁移前快照/JSON 备份恢复、持久化本轮预算会话、单步报价绑定存储及原子幂等操作反馈含延迟反馈归属）。**Sprint 1.3（计算/优化/规划）及 Sprint 1.4（OCR/API/UI）另行审核放行；真实游戏材料消耗建议仍以实机样本验收为放行条件。**
 
 ---
 
@@ -9,9 +9,10 @@
 
 ```mermaid
 flowchart LR
-    P0["Phase 0 v3（dc7e2c3）<br/>调研、需求与架构复审<br/>✅ 有条件通过"] --> P1A["Phase 1 / Sprint 1.1（当前授权）<br/>工程骨架、规则 Schema、全流派配置骨架<br/>合成测试与开源声明"]
-    P1A --> P1B["Phase 1 / Sprint 1.2–1.4（待审放行）<br/>领域持久化、计算与规划引擎、被动 OCR 与 UI 闭环"]
-    P1B --> P2["Phase 2（证据补齐与分发）<br/>其余流派独立校准 + 社区轴本地导入（需独立验证升 Tier 1）<br/>+ 面板/材料 OCR + Windows 单包分发"]
+    P0["Phase 0 v3（dc7e2c3）<br/>调研、需求与架构复审<br/>✅ 有条件通过"] --> P1A["Phase 1 / Sprint 1.1（91fa05d）<br/>工程骨架、规则 Schema、全流派配置骨架<br/>✅ 复审通过"]
+    P1A --> P1B["Phase 1 / Sprint 1.2（当前授权）<br/>领域模型、保护契约、预算会话<br/>SQLite 持久化与原子幂等反馈"]
+    P1B --> P1C["Phase 1 / Sprint 1.3–1.4（待审放行）<br/>计算与规划引擎、被动 OCR 与 UI 闭环"]
+    P1C --> P2["Phase 2（证据补齐与分发）<br/>其余流派独立校准 + 社区轴本地导入（需独立验证升 Tier 1）<br/>+ 面板/材料 OCR + Windows 单包分发"]
     P2 --> P3["Phase 3（生态与可选扩展）<br/>决策复盘看板 + 国际化 + 可选只读 AI/MCP"]
 ```
 
@@ -20,18 +21,18 @@ flowchart LR
 ## Phase 1：MVP 首个可验收闭环（4 个 Sprint）
 
 ### 进入 Phase 1 前置门禁与当前状态
-1. ✅ Phase 0 v3（`dc7e2c3`）已获外部审核**有条件通过**，并授权进入 **Sprint 1.1**；
-2. ⚠️ 本地环境说明：当前研发机全局为 `Python 3.15.0` 与 `Node v24.16.0`（`npm.cmd 11.13.0`），尚未全局安装 `Python 3.12` 或 `uv`。Sprint 1.1 零 SQLite/FastAPI/OCR/AI 依赖，可在项目本地虚拟环境完成验证；进入 Sprint 1.4（RapidOCR/ONNX）前须切换至 `Python 3.12` 运行时；
-3. 明确区分两类验收测试启动节奏：**合成契约与配置验证**使用 `tests/fixtures/synthetic/`（显式标 `synthetic`，严禁冒充游戏数值证据）；**横刀与会意真实单步闭环验收**严格按 [mvp-spec-and-acceptance.md](./mvp-spec-and-acceptance.md) 第 4 节模板与 [rules-evidence-registry.md](../02-research/rules-evidence-registry.md) 第 4 节采样清单采集真实游戏数据，真实数据缺失前标为 `PENDING_REAL_DATA_CAPTURE`，**真实游戏材料消耗建议仍以实机样本验收为放行条件**。
+1. ✅ Phase 0 v3（`dc7e2c3`）已获有条件通过，**Sprint 1.1（`91fa05d`）已通过外部复审**，当前授权进入 **Sprint 1.2**；
+2. ⚠️ 本地环境说明：当前研发机全局为 `Python 3.15.0`（内置 `sqlite3 3.53.4`）与 `Node v24.16.0`（`npm.cmd 11.13.0`），尚未全局安装 `Python 3.12` 或 `uv`。Sprint 1.2 仅使用 Python 标准库 `sqlite3`（领域核心零外部依赖），可在 `.venv` 完成全量验证；进入 Sprint 1.4（RapidOCR/ONNX）前须切换至 `Python 3.12` 运行时；
+3. 明确区分两类验收测试启动节奏：**合成契约与持久化验证**使用独立测试夹具与临时 SQLite 数据库（严禁冒充游戏数值证据）；**横刀与会意真实单步闭环验收**严格按 [mvp-spec-and-acceptance.md](./mvp-spec-and-acceptance.md) 第 4 节模板与 [rules-evidence-registry.md](../02-research/rules-evidence-registry.md) 第 4 节采样清单采集真实游戏数据，真实数据缺失前标为 `PENDING_REAL_DATA_CAPTURE`，**真实游戏材料消耗建议仍以实机样本验收为放行条件**。
 
 ### Sprint 拆分与验收映射（总计 53 项：`AC-001` ~ `AC-053`）
 
 | 迭代 | 模块 | 核心交付物 | 对应自动化验收门禁 | 当前授权状态 |
 | :--- | :--- | :--- | :--- | :---: |
-| **Sprint 1.1** | 工程骨架、规则 Schema、全流派配置骨架与合规声明 | • 初始化 Python 3.12 项目配置（`pyproject.toml`, `pytest`, `ruff`, `mypy`）+ React/Vite/TypeScript 最小可构建前端骨架<br>• 建立 `rules/schema/` 与本地/CI 可复用校验入口（强制 `_meta`、服务器、版本、`rule_id`、验证状态、来源与 `synthetic` 生产目录拦截）<br>• 落地全 12 官方流派 + 合法自定义双武学配置骨架 + 已验证规则范围（未验证国服 115 阶数值保持待验证占位）+ 横刀/会意合成样例（`tests/fixtures/synthetic/`，走同一 Schema）<br>• 建立 MIT `LICENSE`、`THIRD_PARTY_NOTICES.md`、`README` 最短本地命令与 [sprint-1.1-report.md](./sprint-1.1-report.md) | `AC-043`（全项）、`AC-039`（**仅配置结构验证**，不含计算部分） | **✅ 本轮授权实施** |
-| **Sprint 1.2** | 领域模型、保护契约、预算会话与 SQLite 持久化 | • 唯一装备实体（含 `origin_tier`、`unlocked_set_ids`、`transmute_status`/`transmute_history_completeness`/`cooldown_evidence`/`in_game_preview_pool`）、槽位级 `selected_set_id`、8 条统一素材资格契约<br>• 持久化 `CultivationSession` / `SessionBudgetCap`（库存/保留量/本轮余额三分离）与 `ActionCostQuote`<br>• SQLite WAL 仓储、迁移脚本与迁移前快照、JSON 备份恢复<br>• 单一幂等反馈事务（`idempotency_key` + **`target_session_id` 延迟反馈归属** + 同步更新装备、库存、所属轮次累计实耗与超额记账 + 受保护装备已消耗二次强确认）与 `state_version` 失效机制 | `AC-001~003`, `AC-020`, `AC-024~029`, `AC-041`, `AC-049`（持久化与幂等记账）, **`AC-051`（延迟反馈归属）** | ⏳ 待 Sprint 1.1 复审后另行授权 |
-| **Sprint 1.3** | 计算内核、全空间配装搜索、数据门禁与状态转移规划器 | • 防重算底子反推 / `PARTIAL_BASELINE`（含**截断值不足以证明溢出/降档门禁**） / `DELTA_ONLY` 最小基准边界 + MIT 移植确定性伤害数学核 + 分级评估与缺失成本（含**玩家单步报价绑定 `equipment_id` 与修订**）/基准/参数门禁<br>• 转律三操作资格、历史完整性、冷却证据、排除池、空池与恢复边界判定器<br>• 配装组合搜索（小规模全空间精确穷举含 `2+1+1`/散件/免费换套/防双枪复用 + 严格前提帕累托剪枝 + 标 `APPROXIMATE` 束搜索）<br>• 完整状态转移规划器（读取 `ACTIVE` 会话剩余预算、单步随机承诺 + 条件分支、确定性 Tie-breaker、`HOLD` 口径、作用域受限的可证明硬止损含双反例） | `AC-009`, `AC-011~023`, `AC-030~038`, `AC-039`（计算部分）, `AC-040`, `AC-045~050`, **`AC-052`（局部面板有效范围）**, **`AC-053`（玩家报价绑定实体与修订）** | ⏳ 待另行授权 |
-| **Sprint 1.4** | 被动 OCR、Web API 与桌面/副屏 UI 闭环 | • 本地 RapidOCR 适配器（融合 MIT 斜拍 DP 配对与保守纠错思路；独立加载 Apache-2.0 模型与原创词库；零模拟输入；`[转]` 识别不误设历史完整）+ 软指纹消歧<br>• FastAPI 本机接口（含预算会话与单步报价接口）与 React/Tailwind 桌面/副屏 UI（极速建账/真实闭环分层引导、14 要素决策卡片、转律/成本/基准暂停提示、本轮预算面板与延迟归属选择、受保护消耗二次确认）<br>• 跑通横刀（`裂石·钧`）+ 会意（`鸣金·影/虹`）合成契约 E2E（及采集真实样本后的真实闭环验收）+ `start.bat` | `AC-004~008`, `AC-010`, `AC-042`, `AC-044` → **提交 Phase 1 审核报告** | ⏳ 待另行授权 |
+| **Sprint 1.1** | 工程骨架、规则 Schema、全流派配置骨架与合规声明 | • 初始化 Python 3.12 项目配置（`pyproject.toml`, `pytest`, `ruff`, `mypy`）+ React/Vite/TypeScript 最小可构建前端骨架<br>• 建立 `rules/schema/` 与本地/CI 可复用校验入口（含完整性、版本对齐与非法目录防护）<br>• 落地全 12 官方流派 + 合法自定义双武学配置骨架 + 已验证规则范围 + 横刀/会意合成样例<br>• 建立 MIT `LICENSE`、`THIRD_PARTY_NOTICES.md`、`README` 最短本地命令与 [sprint-1.1-report.md](./sprint-1.1-report.md) | `AC-043`（全项）、`AC-039`（**仅配置结构验证**，不含计算部分） | **✅ 已通过复审（`91fa05d`）** |
+| **Sprint 1.2** | 领域模型、保护契约、预算会话与 SQLite 持久化 | • 纯 stdlib 零外部依赖领域核心（`domain/`）：角色、唯一装备实体（含 `origin_tier`、`unlocked_set_ids`、转律完整性与冷却证据）、多配装槽位级 `selected_set_id`、8 条统一素材保护判定、受保护消耗前检与报价绑定模型（`equipment_id` + 适用修订）<br>• 独立 SQLite WAL 适配器（`adapters/sqlite/`）：显式迁移脚本与迁移前热备份快照、JSON 导出与本地限定确认恢复、持久化 `CultivationSession` / `SessionBudgetCap`、`ActionCostQuote` 与审计日志<br>• 单一 `BEGIN IMMEDIATE` 原子幂等反馈事务（`idempotency_key` + `target_session_id` 延迟反馈归属 + 失败全回滚 + 装备修订/库存实扣/所属轮次累计实耗/超额记账/受保护装备二次确认摘除引用 + `state_version` 递增与旧计划标 `STALE`）与 [sprint-1.2-report.md](./sprint-1.2-report.md) | `AC-001~003`（持久化与生效引用集合）, `AC-010`（仓储备份恢复）, `AC-020`（领域事务与 `STALE` 联动）, `AC-024~029`, `AC-041`, `AC-049`（事务与重启持久化部分）, `AC-051`（全项）, `AC-053`（报价绑定存储与修订失效模型部分） | **✅ 本轮授权实施** |
+| **Sprint 1.3** | 计算内核、全空间配装搜索、数据门禁与状态转移规划器 | • 防重算底子反推 / `PARTIAL_BASELINE`（含**截断值不足以证明溢出/降档门禁**） / `DELTA_ONLY` 最小基准边界 + MIT 移植确定性伤害数学核 + 分级评估与缺失成本（含**玩家单步报价绑定 `equipment_id` 与修订**）/基准/参数门禁<br>• 转律三操作资格、历史完整性、冷却证据、排除池、空池与恢复边界判定器<br>• 配装组合搜索（小规模全空间精确穷举含 `2+1+1`/散件/免费换套/防双枪复用 + 严格前提帕累托剪枝 + 标 `APPROXIMATE` 束搜索）<br>• 完整状态转移规划器（读取 `ACTIVE` 会话剩余预算、单步随机承诺 + 条件分支、确定性 Tie-breaker、`HOLD` 口径、作用域受限的可证明硬止损含双反例） | `AC-002~003`（面板与规划使用）, `AC-009`, `AC-011~023`（含 `AC-020` 重算部分）, `AC-030~038`, `AC-039`（计算部分）, `AC-040`, `AC-045~050`（含 `AC-049` 规划停推部分）, `AC-052`, `AC-053`（规划门禁集成部分） | ⏳ 待 Sprint 1.2 复审后另行授权 |
+| **Sprint 1.4** | 被动 OCR、Web API 与桌面/副屏 UI 闭环 | • 本地 RapidOCR 适配器（融合 MIT 斜拍 DP 配对与保守纠错思路；独立加载 Apache-2.0 模型与原创词库；零模拟输入；`[转]` 识别不误设历史完整）+ 软指纹消歧<br>• FastAPI 本机接口（含预算会话与单步报价接口）与 React/Tailwind 桌面/副屏 UI（极速建账/真实闭环分层引导、14 要素决策卡片、转律/成本/基准暂停提示、本轮预算面板与延迟归属选择、受保护消耗二次确认）<br>• 跑通横刀（`裂石·钧`）+ 会意（`鸣金·影/虹`）合成契约 E2E（及采集真实样本后的真实闭环验收）+ `start.bat` | `AC-004~008`, `AC-010`（UI/API 入口）, `AC-042`, `AC-044` → **提交 Phase 1 审核报告** | ⏳ 待另行授权 |
 
 ---
 

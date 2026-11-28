@@ -164,8 +164,13 @@ erDiagram
 
 ## 5. SQLite 持久化与恢复设计
 
-- 单文件本地 SQLite（开启 `WAL` 与 `PRAGMA foreign_keys = ON`），核心表包含：
-  - `equipments` 新增 `origin_tier`、`unlocked_set_ids_json`、`transmute_status`、`transmute_history_completeness`、`transmuted_slot_index`、`in_game_preview_pool_json`、`last_transmute_at`、`cooldown_evidence`、`last_reset_at`、`reset_cooldown_evidence` 列；
-  - `loadout_slots` 含 `selected_set_id` 列与 `UNIQUE(loadout_id, equipment_id)` 约束；
-  - 新增 `equipment_transmute_history`、`cultivation_sessions`、`session_budget_caps`、`action_cost_quotes` 表。
-- 迁移前自动生成 `backups/pre_migration_vX.db`；支持全量逻辑 JSON 导出（含当前活跃预算会话与实耗流水）与 `sqlite3.Connection.backup()` 热备份；恢复前强制校验 `acknowledge_local_only=true` 并提示无法撤销游戏内已发生操作。
+- **物理架构隔离**：纯领域核心（`src/yanyun_optimizer/domain/`）零 `sqlite3`/Web/OCR/AI 依赖；SQLite 持久化、显式 SQL 迁移与热备份恢复全部收敛于独立适配器层（`src/yanyun_optimizer/adapters/sqlite/`）。
+- 单文件本地 SQLite（每次连接强制开启 `PRAGMA journal_mode = WAL` 与 `PRAGMA foreign_keys = ON`），核心表包含：
+  - `schema_migrations`（记录已应用版本号与应用时间）；
+  - `characters`（含 `active_loadout_id` 与单调递增 `state_version`）；
+  - `equipments`（含 `revision_id`、`origin_tier`、`unlocked_set_ids_json`、`transmute_status`、`transmute_history_completeness`、`transmuted_slot_index`、`in_game_preview_pool_json`、`last_transmute_at`、`cooldown_evidence`、`last_reset_at`、`reset_cooldown_evidence`、`graduated_for_paths_json`、`reserved_for_paths_json`、`auto_high_potential_paths_json` 列）；
+  - `equipment_affixes`、`equipment_transmute_history`、`equipment_revisions`；
+  - `loadouts` 与 `loadout_slots`（含 `selected_set_id`、`UNIQUE(loadout_id, slot_key)` 与 `UNIQUE(loadout_id, equipment_id)` 双唯一约束）；
+  - `base_stat_snapshots`、`resource_balances`、`cultivation_sessions`（部分唯一索引保证每角色同时至多 1 个 `ACTIVE` 会话）、`session_budget_caps`；
+  - `action_cost_quotes`（保留 `equipment_id` 与 `applicable_equipment_revision_id` 绑定列）、`decision_plans`（随 `state_version` 递增自动标 `STALE`）、`action_feedbacks`（`idempotency_key UNIQUE` + `target_session_id` + 缓存回执 `receipt_json`）、`audit_events`。
+- **迁移前快照与备份恢复**：对已有旧版数据库执行 schema 升级前自动通过 `sqlite3.Connection.backup()` 生成 `backups/pre_migration_v{from}_to_v{to}_{ts}.db` 热快照；支持全量逻辑 JSON 导出（含角色、装备、配装、库存、最低保留量、本轮预算、报价、计划、回执与审计记录）与恢复（缺 `acknowledge_local_only=true` 明确拒绝，恢复前生成 `pre_restore_*.db` 保护快照，并返回“仅还原本地软件记录，无法撤销游戏内已发生操作”的显式提示）。

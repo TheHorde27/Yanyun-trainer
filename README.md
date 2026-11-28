@@ -2,7 +2,7 @@
 
 > 面向《燕云十六声》玩家的 Local-first 开源全流派装备资产管理与资源约束优化平台。
 
-**当前状态**：`Phase 0 v3（dc7e2c3）有条件通过` → **`Phase 1 / Sprint 1.1 实施完成（待外部审核）`** — 已完成 Python 与 React/Vite/TypeScript 最小工程骨架、版本化规则 JSON Schema 与本地/CI 校验器、全 12 官方流派与合法自定义双武学配置骨架、合成夹具测试及 MIT 开源声明；**Sprint 1.2 及之后的业务实现须待本轮审核批准后展开，真实游戏材料消耗建议仍以实机样本验收为放行条件。**
+**当前状态**：`Phase 0 v3（dc7e2c3）有条件通过` → `Phase 1 / Sprint 1.1（91fa05d）通过外部复审` → **`Phase 1 / Sprint 1.2 实施完成（待外部复审）`** — 已完成零外部依赖领域核心、统一 8 条素材保护判定、SQLite WAL 持久化与迁移前快照/JSON 备份恢复、持久化本轮预算会话、单步报价实体/修订绑定模型及原子幂等操作反馈（含延迟反馈轮次归属）；**Sprint 1.3（计算/优化/规划）与 Sprint 1.4（OCR/API/UI）须待本轮审核批准后展开，真实游戏材料消耗建议仍以实机样本验收为放行条件。**
 
 ## 项目目标
 
@@ -45,7 +45,8 @@ npm.cmd --prefix frontend run build
 | 模块 | 文档 | 核心内容 |
 | :--- | :--- | :--- |
 | 研发规范 | [AGENTS.md](./AGENTS.md) | 安全红线、SDD 流程、架构隔离与开源合规守则 |
-| **Sprint 1.1 报告** | [docs/04-planning/sprint-1.1-report.md](./docs/04-planning/sprint-1.1-report.md) | **Sprint 1.1 阶段交付报告：交付文件、复现命令、实测结果、已验证与待后续验收边界、真实样本采集状态** |
+| **Sprint 1.2 报告** | [docs/04-planning/sprint-1.2-report.md](./docs/04-planning/sprint-1.2-report.md) | **Sprint 1.2 阶段交付报告：领域模型、SQLite 持久化/快照/备份、原子幂等反馈与验证结果** |
+| Sprint 1.1 报告（已通过） | [docs/04-planning/sprint-1.1-report.md](./docs/04-planning/sprint-1.1-report.md) | Sprint 1.1 阶段交付与复审修复报告（基线 `91fa05d` 已通过外部复审） |
 | v3 复审报告（历史） | [docs/04-planning/phase0-v3-review-report.md](./docs/04-planning/phase0-v3-review-report.md) | Phase 0 第三版复审报告（基线 `dc7e2c3` 已获有条件通过） |
 | v2 复审报告（历史） | [docs/04-planning/phase0-v2-review-report.md](./docs/04-planning/phase0-v2-review-report.md) | Phase 0 第二版复审历史记录 |
 | 产品需求 | [docs/01-product/prd.md](./docs/01-product/prd.md) | 产品目标、16 类场景、FR-001~FR-012、统一保护契约、持久化预算与数据门禁 |
