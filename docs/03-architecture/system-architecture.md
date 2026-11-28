@@ -10,7 +10,7 @@
 
 | 检查项 | 实测结果 | 工程影响与对策 |
 | :--- | :--- | :--- |
-| 当前工作目录 | `D:\Coding\Yanyun-Optimizer`（已初始化 Git 仓库，分支 `main`，无提交；配置有 `remote.origin` 指向 `TheHorde27/Yanyun-Optimizer.git`，本阶段禁止推送） | 目录洁净，适合直接建立 SDD 文档基线 |
+| 当前工作目录 | `D:\Coding\Yanyun-Optimizer`（Git 仓库 `main` 分支，Phase 0 第一版基线 `5bd7003`，当前 v2 修订保留在本地工作区供外部复审；`remote.origin` 指向 `TheHorde27/Yanyun-Optimizer.git`，本阶段禁止推送） | 目录洁净，仅包含 SDD 规范文档，未引入业务代码或依赖 |
 | Git | `2.54.0.windows.1`（含 Git LFS 配置） | 可直接满足本地版本控制 |
 | Python | `Python 3.15.0`（`C:\Users\mvpya\AppData\Local\Programs\Python\Python315\python.exe`），`pip 26.2.1`，内置 `sqlite3 3.53.4`；`py` 启动器未找到其它版本 | ⚠️ **关键环境风险**：经源码审计确认，`rapidocr-onnxruntime`、`onnxruntime` 等 ONNX 生态对 Python 版本高度敏感（如 `lvjiang` 实锤要求 `>=3.11,<3.13`），**Python 3.15.0 极可能缺少 `onnxruntime`/`opencv` 预编译 Wheel**！Phase 1 开发前需安装 `uv`（支持无侵入托管 Python 3.12 运行时）或独立 Python 3.12 虚拟环境 |
 | uv | 未安装（`CommandNotFound`） | 建议在进入 Phase 1 经用户批准后安装 `uv` 以统一管理 Python 3.12 + 锁文件 |
@@ -85,9 +85,9 @@ flowchart TB
 
 为彻底满足“新增流派/新赛季阶数不改核心引擎”的需求，采用 **三层规则加载体系**：
 
-1. **只读内置规则层（`rules/cn/`）**：随版本发布，包含经审核的阶数满值表、部位池、12 流派基础规则与已验证计算参数，全部附带 JSON Schema 校验与证据登记 ID。
-2. **用户本地导入层（`user_data/imported_rules/`，Phase 2）**：允许用户自行导入社区维护的 `.xlsx` 竞速轴表或第三方规则补丁包，经沙箱化解析器提取为标准化的 `RotationModel` JSON（**绝不执行 VBA/宏**，仅纯数据与安全表达式求值）。
-3. **角色覆盖层（SQLite）**：支持玩家自定义合法双武学混搭、自定义心法组合、面板校准系数覆盖（例如用于提前实测验证 115 阶五维换算系数）。
+1. **只读内置规则层（`rules/cn/`）**：随版本发布，包含经独立溯源审核的阶数规则、部位池、12 流派基础规则与已验证计算参数，全部附带 JSON Schema 校验与证据登记 ID；**严禁将非商用或无授权上游配置/表格直接入库**。
+2. **用户本地导入层（`user_data/imported_rules/`，Phase 2）**：允许用户自行导入社区维护的 `.xlsx` 竞速轴表或规则补丁包，经独立实现的沙箱化解析器提取为标准化的 `RotationModel` JSON（**绝不执行 VBA/宏**，仅纯数据与安全表达式求值）。导入后强制保留原始来源与 **`COMMUNITY_IMPORTED`** 验证状态，**仅当通过本项目独立实测与回归锚点验证后，才允许升级为已验证 DPS（Tier 1）**。
+3. **角色覆盖层（SQLite）**：支持玩家自定义合法双武学混搭、自定义心法组合、面板校准系数覆盖（例如用于按采样清单实测校准 115 阶五维换算系数）。
 
 **加载优先级**：`角色显式校准覆盖 > 用户本地导入流派轴 > 内置已验证规则`，并在每次计算结果 `CalculationProvenance` 中完整回传所用规则版本号、来源与验证等级。
 
