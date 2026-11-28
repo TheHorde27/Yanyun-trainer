@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://yanyun-optimizer.local/schemas/build-config.schema.json",
+  "title": "Yanyun Optimizer Martial Path / Custom Dual Build Configuration Schema",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "synthetic",
+    "_meta",
+    "config_id",
+    "name",
+    "mode",
+    "path_id",
+    "main_martial_art_id",
+    "sub_martial_art_id",
+    "scene",
+    "weapons"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "type": "string", "const": "1.0.0" },
+    "synthetic": { "type": "boolean" },
+    "_meta": { "$ref": "common.schema.json#/$defs/rule_meta" },
+    "config_id": { "type": "string", "pattern": "^[a-z0-9_-]+$" },
+    "name": { "type": "string", "minLength": 1 },
+    "mode": {
+      "type": "string",
+      "enum": ["official", "custom"]
+    },
+    "path_id": { "type": "string", "pattern": "^[a-z_]+$" },
+    "sub_build_id": { "type": "string", "pattern": "^[a-z0-9_]+$" },
+    "main_martial_art_id": { "type": "string", "pattern": "^[a-z0-9_]+$" },
+    "sub_martial_art_id": { "type": "string", "pattern": "^[a-z0-9_]+$" },
+    "scene": {
+      "type": "string",
+      "enum": ["PVE_RAID", "PVE_SOLO", "PVP_ZHIGE"]
+    },
+    "weapons": {
+      "type": "object",
+      "required": ["main_weapon_subtype", "sub_weapon_subtype"],
+      "additionalProperties": false,
+      "properties": {
+        "main_weapon_subtype": { "type": "string", "pattern": "^[a-z_]+$" },
+        "sub_weapon_subtype": { "type": "string", "pattern": "^[a-z_]+$" },
+        "main_equipment_id": { "type": "string", "minLength": 1 },
+        "sub_equipment_id": { "type": "string", "minLength": 1 }
+      }
+    },
+    "numeric_validation_status": { "$ref": "common.schema.json#/$defs/path_numeric_status" },
+    "synthetic_notes": { "type": "string", "minLength": 1 },
+    "synthetic_scenario_data": { "type": "object" }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "mode": { "const": "custom" } },
+        "required": ["mode"]
+      },
+      "then": {
+        "properties": { "path_id": { "const": "custom" } }
+      }
+    },
+    {
+      "if": {
+        "properties": { "synthetic": { "const": false } },
+        "required": ["synthetic"]
+      },
+      "then": {
+        "not": {
+          "anyOf": [
+            { "required": ["synthetic_notes"] },
+            { "required": ["synthetic_scenario_data"] }
+          ]
+        }
+      }
+    }
+  ]
+}

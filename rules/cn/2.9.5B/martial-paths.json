@@ -1,0 +1,456 @@
+{
+  "schema_version": "1.0.0",
+  "_meta": {
+    "rule_ids": ["RULE-001", "RULE-009a", "RULE-021"],
+    "server": "CN",
+    "game_version": "2.9.5B",
+    "tier": 115,
+    "validation_status": "OFFICIAL",
+    "sources": [
+      {
+        "source_type": "OFFICIAL_ANNOUNCEMENT",
+        "label": "2026-09-25 官网公告（流派扩展与免费换套）",
+        "url": "https://www.yysls.cn/news/official/20260925/37780_1315086.html",
+        "clause": "流派拓展预告与培养体验优化第 3 条",
+        "published_at": "2026-09-25"
+      },
+      {
+        "source_type": "OFFICIAL_ANNOUNCEMENT",
+        "label": "2026-11-06 官网在线修复（确认鸣金·霆等新武学）",
+        "url": "https://www.yysls.cn/news/update/20261106/40412_1319024.html",
+        "clause": "2026-11-06/10/11 修复条目确认鸣金·霆、决狱悬锋枪、悬身拳法、断水双诀、牵丝·翊、文动霓裳",
+        "published_at": "2026-11-06"
+      },
+      {
+        "source_type": "OFFICIAL_ANNOUNCEMENT",
+        "label": "2026-09-29 官网在线修复（确认破竹·樽）",
+        "url": "https://www.yysls.cn/news/update/20260929/40412_1315311.html",
+        "clause": "2026-09-24 修复条目确认破竹·樽",
+        "published_at": "2026-09-29"
+      }
+    ],
+    "known_limitations": [
+      "本文件定义国服 2.9.5B 全部 12 正式流派、10 武器品类、24 套武学及合法自定义双武学配置骨架；不包含未独立验证的 115 阶技能倍率或精确 DPS 数值。"
+    ]
+  },
+  "attribute_families": [
+    { "id": "mingjin", "name_zh": "鸣金", "transmute_library_tendency": "affinity" },
+    { "id": "lieshi", "name_zh": "裂石", "transmute_library_tendency": "crit" },
+    { "id": "qiansi", "name_zh": "牵丝", "transmute_library_tendency": "crit" },
+    { "id": "pozhu", "name_zh": "破竹", "transmute_library_tendency": "crit" }
+  ],
+  "weapon_subtypes": [
+    { "id": "sword", "name_zh": "剑" },
+    { "id": "spear", "name_zh": "枪" },
+    { "id": "modao", "name_zh": "陌刀" },
+    { "id": "hengdao", "name_zh": "横刀" },
+    { "id": "dual_blades", "name_zh": "双刀" },
+    { "id": "umbrella", "name_zh": "伞" },
+    { "id": "fan", "name_zh": "扇" },
+    { "id": "rope_dart", "name_zh": "绳镖" },
+    { "id": "gauntlets", "name_zh": "手甲" },
+    { "id": "war_drum", "name_zh": "舞绫鼓" }
+  ],
+  "martial_arts": [
+    { "id": "wuming_sword", "name_zh": "无名剑法", "weapon_subtype": "sword", "attribute_family": "mingjin", "official_path_id": "mingjin_hong" },
+    { "id": "wuming_spear", "name_zh": "无名枪法", "weapon_subtype": "spear", "attribute_family": "mingjin", "official_path_id": "mingjin_hong" },
+    { "id": "jiju_nine_sword", "name_zh": "积矩九剑", "weapon_subtype": "sword", "attribute_family": "mingjin", "official_path_id": "mingjin_ying" },
+    { "id": "jiuqu_spear", "name_zh": "九曲惊神枪", "weapon_subtype": "spear", "attribute_family": "mingjin", "official_path_id": "mingjin_ying" },
+    { "id": "jueyu_spear", "name_zh": "决狱悬锋枪", "weapon_subtype": "spear", "attribute_family": "mingjin", "official_path_id": "mingjin_ting" },
+    { "id": "boshan_spear", "name_zh": "拨山取月枪", "weapon_subtype": "spear", "attribute_family": "mingjin", "official_path_id": "mingjin_ting" },
+    { "id": "jiefu_modao", "name_zh": "嗟夫刀法", "weapon_subtype": "modao", "attribute_family": "lieshi", "official_path_id": "lieshi_wei" },
+    { "id": "bafang_spear", "name_zh": "八方风雷枪", "weapon_subtype": "spear", "attribute_family": "lieshi", "official_path_id": "lieshi_wei" },
+    { "id": "zhanxue_hengdao", "name_zh": "斩雪刀法", "weapon_subtype": "hengdao", "attribute_family": "lieshi", "official_path_id": "lieshi_jun" },
+    { "id": "shifang_modao", "name_zh": "十方破阵", "weapon_subtype": "modao", "attribute_family": "lieshi", "official_path_id": "lieshi_jun" },
+    { "id": "jiuchong_umbrella", "name_zh": "九重春色", "weapon_subtype": "umbrella", "attribute_family": "qiansi", "official_path_id": "qiansi_yu" },
+    { "id": "qingshan_fan", "name_zh": "青山执笔", "weapon_subtype": "fan", "attribute_family": "qiansi", "official_path_id": "qiansi_yu" },
+    { "id": "mingchuan_fan", "name_zh": "明川药典", "weapon_subtype": "fan", "attribute_family": "qiansi", "official_path_id": "qiansi_lin" },
+    { "id": "qianxiang_umbrella", "name_zh": "千香引魂蛊", "weapon_subtype": "umbrella", "attribute_family": "qiansi", "official_path_id": "qiansi_lin" },
+    { "id": "wendong_drum", "name_zh": "文动霓裳", "weapon_subtype": "war_drum", "attribute_family": "qiansi", "official_path_id": "qiansi_yi" },
+    { "id": "xingyou_fan", "name_zh": "杏游草野", "weapon_subtype": "fan", "attribute_family": "qiansi", "official_path_id": "qiansi_yi" },
+    { "id": "nili_dual_blades", "name_zh": "泥犁三垢", "weapon_subtype": "dual_blades", "attribute_family": "pozhu", "official_path_id": "pozhu_feng" },
+    { "id": "suzi_youchen_rope", "name_zh": "粟子游尘", "weapon_subtype": "rope_dart", "attribute_family": "pozhu", "official_path_id": "pozhu_feng" },
+    { "id": "zuimeng_umbrella", "name_zh": "醉梦游春", "weapon_subtype": "umbrella", "attribute_family": "pozhu", "official_path_id": "pozhu_chen" },
+    { "id": "suzi_xingyun_rope", "name_zh": "粟子行云", "weapon_subtype": "rope_dart", "attribute_family": "pozhu", "official_path_id": "pozhu_chen" },
+    { "id": "tianzhi_gauntlets", "name_zh": "天志垂象", "weapon_subtype": "gauntlets", "attribute_family": "pozhu", "official_path_id": "pozhu_yuan" },
+    { "id": "qianji_rope", "name_zh": "千机索天", "weapon_subtype": "rope_dart", "attribute_family": "pozhu", "official_path_id": "pozhu_yuan" },
+    { "id": "xuanshen_gauntlets", "name_zh": "悬身拳法", "weapon_subtype": "gauntlets", "attribute_family": "pozhu", "official_path_id": "pozhu_zun" },
+    { "id": "duanshui_dual_blades", "name_zh": "断水双诀", "weapon_subtype": "dual_blades", "attribute_family": "pozhu", "official_path_id": "pozhu_zun" }
+  ],
+  "official_paths": [
+    {
+      "id": "mingjin_hong",
+      "name_zh": "鸣金·虹",
+      "attribute_family": "mingjin",
+      "main_martial_art_id": "wuming_sword",
+      "sub_martial_art_id": "wuming_spear",
+      "weapon_pair": ["sword", "spear"],
+      "allows_same_weapon_subtype": false,
+      "sub_builds": [{ "id": "wuming_sword_qi", "name_zh": "无名剑气" }],
+      "numeric_validation_status": "partial",
+      "evaluation_tier_cap": "TIER_2_STATIC",
+      "mvp_vertical_slice_role": "REPRESENTATIVE_HUIYI",
+      "_meta": {
+        "rule_ids": ["RULE-001", "RULE-010", "RULE-011"],
+        "server": "CN",
+        "game_version": "2.9.5B",
+        "tier": 115,
+        "validation_status": "COMMUNITY_RESEARCH",
+        "sources": [
+          {
+            "source_type": "OSS_COMMIT",
+            "label": "where-winds-meet-dps (MIT) bellstrike-splendor 国际服锚点（仅限<=100阶）",
+            "repo_url": "https://github.com/M1zuke/where-winds-meet-dps",
+            "commit_sha": "362db6e9ebcfff523d5e84fa04444374483826f6",
+            "file_path": "src/data/classes/bellstrike-splendor/index.ts",
+            "lines": "L1-L40"
+          }
+        ],
+        "known_limitations": [
+          "外服锚点仅限国际服至 100 阶，国服 115 阶系数与套装实测尚未采集。"
+        ]
+      }
+    },
+    {
+      "id": "mingjin_ying",
+      "name_zh": "鸣金·影",
+      "attribute_family": "mingjin",
+      "main_martial_art_id": "jiju_nine_sword",
+      "sub_martial_art_id": "jiuqu_spear",
+      "weapon_pair": ["sword", "spear"],
+      "allows_same_weapon_subtype": false,
+      "sub_builds": [{ "id": "nine_sword_bleed", "name_zh": "九剑流血爆发" }],
+      "numeric_validation_status": "partial",
+      "evaluation_tier_cap": "TIER_2_STATIC",
+      "mvp_vertical_slice_role": "REPRESENTATIVE_HUIYI",
+      "_meta": {
+        "rule_ids": ["RULE-001", "RULE-010", "RULE-011"],
+        "server": "CN",
+        "game_version": "2.9.5B",
+        "tier": 115,
+        "validation_status": "COMMUNITY_RESEARCH",
+        "sources": [
+          {
+            "source_type": "OSS_COMMIT",
+            "label": "where-winds-meet-dps (MIT) bellstrike-umbra 国际服锚点（仅限<=100阶）",
+            "repo_url": "https://github.com/M1zuke/where-winds-meet-dps",
+            "commit_sha": "362db6e9ebcfff523d5e84fa04444374483826f6",
+            "file_path": "src/data/classes/bellstrike-umbra/index.ts",
+            "lines": "L1-L40"
+          }
+        ],
+        "known_limitations": [
+          "外服锚点仅限国际服至 100 阶，国服 115 阶系数与飞隼套实测尚未采集。"
+        ]
+      }
+    },
+    {
+      "id": "mingjin_ting",
+      "name_zh": "鸣金·霆",
+      "attribute_family": "mingjin",
+      "main_martial_art_id": "jueyu_spear",
+      "sub_martial_art_id": "boshan_spear",
+      "weapon_pair": ["spear", "spear"],
+      "allows_same_weapon_subtype": true,
+      "sub_builds": [{ "id": "dual_spear_default", "name_zh": "双枪锋锐派生" }],
+      "numeric_validation_status": "unverified",
+      "evaluation_tier_cap": "TIER_3_PROXY",
+      "mvp_vertical_slice_role": "CONFIG_SKELETON_ONLY",
+      "_meta": {
+        "rule_ids": ["RULE-001", "RULE-008"],
+        "server": "CN",
+        "game_version": "2.9.5B",
+        "tier": 115,
+        "validation_status": "OFFICIAL",
+        "sources": [
+          {
+            "source_type": "OFFICIAL_ANNOUNCEMENT",
+            "label": "2026-11-06 官网在线修复（确认鸣金·霆与决狱悬锋枪）",
+            "url": "https://www.yysls.cn/news/update/20261106/40412_1319024.html",
+            "clause": "2026-11-06/10 修复条目确认鸣金·霆与决狱悬锋枪",
+            "published_at": "2026-11-06"
+          }
+        ],
+        "known_limitations": [
+          "主副武器同为枪，单套配装严禁复用同一 equipment_id；115 阶数值与双枪同名增伤叠加待实测。"
+        ]
+      }
+    },
+    {
+      "id": "lieshi_wei",
+      "name_zh": "裂石·威",
+      "attribute_family": "lieshi",
+      "main_martial_art_id": "jiefu_modao",
+      "sub_martial_art_id": "bafang_spear",
+      "weapon_pair": ["modao", "spear"],
+      "allows_same_weapon_subtype": false,
+      "sub_builds": [
+        { "id": "tank_main", "name_zh": "主 T 承伤" },
+        { "id": "dps_heavy", "name_zh": "威威输出" }
+      ],
+      "numeric_validation_status": "partial",
+      "evaluation_tier_cap": "TIER_3_PROXY",
+      "mvp_vertical_slice_role": "CONFIG_SKELETON_ONLY",
+      "_meta": {
+        "rule_ids": ["RULE-001", "RULE-020"],
+        "server": "CN",
+        "game_version": "2.9.5B",
+        "tier": 115,
+        "validation_status": "COMMUNITY_RESEARCH",
+        "sources": [
+          {
+            "source_type": "OSS_COMMIT",
+            "label": "where-winds-meet-dps (MIT) stonesplit-strength 国际服锚点（仅限<=100阶）",
+            "repo_url": "https://github.com/M1zuke/where-winds-meet-dps",
+            "commit_sha": "362db6e9ebcfff523d5e84fa04444374483826f6",
+            "file_path": "src/data/classes/stonesplit-strength/index.ts",
+            "lines": "L1-L40"
+          }
+        ],
+        "known_limitations": [
+          "纯 T 承伤定量模型为 UNKNOWN，国服 115 阶输出数值待独立采样。"
+        ]
+      }
+    },
+    {
+      "id": "lieshi_jun",
+      "name_zh": "裂石·钧",
+      "attribute_family": "lieshi",
+      "main_martial_art_id": "zhanxue_hengdao",
+      "sub_martial_art_id": "shifang_modao",
+      "weapon_pair": ["hengdao", "modao"],
+      "allows_same_weapon_subtype": false,
+      "sub_builds": [
+        { "id": "pure_hengdao", "name_zh": "纯唐轴（横刀主）" },
+        { "id": "dual_swap", "name_zh": "双切轴（陌刀蓄力主）" }
+      ],
+      "numeric_validation_status": "unverified",
+      "evaluation_tier_cap": "TIER_3_PROXY",
+      "mvp_vertical_slice_role": "REPRESENTATIVE_HENGDAO",
+      "_meta": {
+        "rule_ids": ["RULE-001", "RULE-016", "RULE-018"],
+        "server": "CN",
+        "game_version": "2.9.5B",
+        "tier": 115,
+        "validation_status": "UNKNOWN",
+        "sources": [],
+        "known_limitations": [
+          "外服无验证锚点；国服 115 阶五维系数、断岳套与横刀木桩实测样本尚未采集（当前仅支持配置骨架与合成契约验证）。"
+        ]
+      }
+    },
+    {
+      "id": "qiansi_yu",
+      "name_zh": "牵丝·玉",
+      "attribute_family": "qiansi",
+      "main_martial_art_id": "jiuchong_umbrella",
+      "sub_martial_art_id": "qingshan_fan",
+      "weapon_pair": ["umbrella", "fan"],
+      "allows_same_weapon_subtype": false,
+      "sub_builds": [
+        { "id": "aerial_yu", "name_zh": "飞天玉" },
+        { "id": "ground_yu", "name_zh": "走地玉" }
+      ],
+      "numeric_validation_status": "unverified",
+      "evaluation_tier_cap": "TIER_3_PROXY",
+      "mvp_vertical_slice_role": "CONFIG_SKELETON_ONLY",
+      "_meta": {
+        "rule_ids": ["RULE-001"],
+        "server": "CN",
+        "game_version": "2.9.5B",
+        "tier": 115,
+        "validation_status": "UNKNOWN",
+        "sources": [],
+        "known_limitations": [
+          "where-winds-meet-dps 中 silkbind-jade 标注 validated=false；国服 115 阶数值待独立采集。"
+        ]
+      }
+    },
+    {
+      "id": "qiansi_lin",
+      "name_zh": "牵丝·霖",
+      "attribute_family": "qiansi",
+      "main_martial_art_id": "mingchuan_fan",
+      "sub_martial_art_id": "qianxiang_umbrella",
+      "weapon_pair": ["fan", "umbrella"],
+      "allows_same_weapon_subtype": false,
+      "sub_builds": [
+        { "id": "pure_healer", "name_zh": "纯奶" },
+        { "id": "fire_fist_burst", "name_zh": "火拳爆发" }
+      ],
+      "numeric_validation_status": "proxy_only",
+      "evaluation_tier_cap": "TIER_3_PROXY",
+      "mvp_vertical_slice_role": "CONFIG_SKELETON_ONLY",
+      "_meta": {
+        "rule_ids": ["RULE-001", "RULE-019"],
+        "server": "CN",
+        "game_version": "2.9.5B",
+        "tier": 115,
+        "validation_status": "COMMUNITY_RESEARCH",
+        "sources": [
+          {
+            "source_type": "COMMUNITY_REFERENCE",
+            "label": "牵丝·霖纯治疗机制定性社区记录",
+            "note": "纯奶必中、仅会心不会意、不吃精准与会意；定量治疗公式未知。"
+          }
+        ],
+        "known_limitations": [
+          "纯治疗定量公式为 UNKNOWN，仅允许 Tier 3 代理评估。"
+        ]
+      }
+    },
+    {
+      "id": "qiansi_yi",
+      "name_zh": "牵丝·翊",
+      "attribute_family": "qiansi",
+      "main_martial_art_id": "wendong_drum",
+      "sub_martial_art_id": "xingyou_fan",
+      "weapon_pair": ["war_drum", "fan"],
+      "allows_same_weapon_subtype": false,
+      "sub_builds": [{ "id": "melody_support_dps", "name_zh": "团队增益与远程输出" }],
+      "numeric_validation_status": "unverified",
+      "evaluation_tier_cap": "TIER_3_PROXY",
+      "mvp_vertical_slice_role": "CONFIG_SKELETON_ONLY",
+      "_meta": {
+        "rule_ids": ["RULE-001"],
+        "server": "CN",
+        "game_version": "2.9.5B",
+        "tier": 115,
+        "validation_status": "OFFICIAL",
+        "sources": [
+          {
+            "source_type": "OFFICIAL_ANNOUNCEMENT",
+            "label": "2026-11-06 官网在线修复（确认牵丝·翊与文动霓裳）",
+            "url": "https://www.yysls.cn/news/update/20261106/40412_1319024.html",
+            "clause": "2026-11-11 修复条目确认牵丝·翊与文动霓裳",
+            "published_at": "2026-11-06"
+          }
+        ],
+        "known_limitations": [
+          "流派与武学名称经官方公告确认，115 阶套装与技能数值待独立采集。"
+        ]
+      }
+    },
+    {
+      "id": "pozhu_feng",
+      "name_zh": "破竹·风",
+      "attribute_family": "pozhu",
+      "main_martial_art_id": "nili_dual_blades",
+      "sub_martial_art_id": "suzi_youchen_rope",
+      "weapon_pair": ["dual_blades", "rope_dart"],
+      "allows_same_weapon_subtype": false,
+      "sub_builds": [{ "id": "high_freq_combo", "name_zh": "高频连击与鼠鼠协同" }],
+      "numeric_validation_status": "unverified",
+      "evaluation_tier_cap": "TIER_3_PROXY",
+      "mvp_vertical_slice_role": "CONFIG_SKELETON_ONLY",
+      "_meta": {
+        "rule_ids": ["RULE-001"],
+        "server": "CN",
+        "game_version": "2.9.5B",
+        "tier": 115,
+        "validation_status": "UNKNOWN",
+        "sources": [],
+        "known_limitations": [
+          "国服 115 阶精确数值与燕归套实测待采集。"
+        ]
+      }
+    },
+    {
+      "id": "pozhu_chen",
+      "name_zh": "破竹·尘",
+      "attribute_family": "pozhu",
+      "main_martial_art_id": "zuimeng_umbrella",
+      "sub_martial_art_id": "suzi_xingyun_rope",
+      "weapon_pair": ["umbrella", "rope_dart"],
+      "allows_same_weapon_subtype": false,
+      "sub_builds": [{ "id": "resonance_debuff", "name_zh": "接伞共鸣与失魂辅助" }],
+      "numeric_validation_status": "partial",
+      "evaluation_tier_cap": "TIER_2_STATIC",
+      "mvp_vertical_slice_role": "CONFIG_SKELETON_ONLY",
+      "_meta": {
+        "rule_ids": ["RULE-001"],
+        "server": "CN",
+        "game_version": "2.9.5B",
+        "tier": 115,
+        "validation_status": "COMMUNITY_RESEARCH",
+        "sources": [
+          {
+            "source_type": "OSS_COMMIT",
+            "label": "where-winds-meet-dps (MIT) bamboocut-draught 国际服锚点（仅限<=100阶）",
+            "repo_url": "https://github.com/M1zuke/where-winds-meet-dps",
+            "commit_sha": "362db6e9ebcfff523d5e84fa04444374483826f6",
+            "file_path": "src/data/classes/bamboocut-draught/index.ts",
+            "lines": "L1-L40"
+          }
+        ],
+        "known_limitations": [
+          "外服锚点仅限国际服至 100 阶，国服 115 阶数值待独立采集。"
+        ]
+      }
+    },
+    {
+      "id": "pozhu_yuan",
+      "name_zh": "破竹·鸢",
+      "attribute_family": "pozhu",
+      "main_martial_art_id": "tianzhi_gauntlets",
+      "sub_martial_art_id": "qianji_rope",
+      "weapon_pair": ["gauntlets", "rope_dart"],
+      "allows_same_weapon_subtype": false,
+      "sub_builds": [{ "id": "four_bean_charge", "name_zh": "四豆蓄力拳核爆" }],
+      "numeric_validation_status": "unverified",
+      "evaluation_tier_cap": "TIER_3_PROXY",
+      "mvp_vertical_slice_role": "CONFIG_SKELETON_ONLY",
+      "_meta": {
+        "rule_ids": ["RULE-001"],
+        "server": "CN",
+        "game_version": "2.9.5B",
+        "tier": 115,
+        "validation_status": "UNKNOWN",
+        "sources": [],
+        "known_limitations": [
+          "国服 115 阶数值与撼天套实测待采集；会意率在会心体系下可能呈非单调影响。"
+        ]
+      }
+    },
+    {
+      "id": "pozhu_zun",
+      "name_zh": "破竹·樽",
+      "attribute_family": "pozhu",
+      "main_martial_art_id": "xuanshen_gauntlets",
+      "sub_martial_art_id": "duanshui_dual_blades",
+      "weapon_pair": ["gauntlets", "dual_blades"],
+      "allows_same_weapon_subtype": false,
+      "sub_builds": [{ "id": "drunken_fist_default", "name_zh": "醉拳浓醺/酩酊" }],
+      "numeric_validation_status": "unverified",
+      "evaluation_tier_cap": "TIER_3_PROXY",
+      "mvp_vertical_slice_role": "CONFIG_SKELETON_ONLY",
+      "_meta": {
+        "rule_ids": ["RULE-001"],
+        "server": "CN",
+        "game_version": "2.9.5B",
+        "tier": 115,
+        "validation_status": "OFFICIAL",
+        "sources": [
+          {
+            "source_type": "OFFICIAL_ANNOUNCEMENT",
+            "label": "2026-09-29 & 2026-11-06 官网在线修复（确认破竹·樽、悬身拳法与断水双诀）",
+            "url": "https://www.yysls.cn/news/update/20261106/40412_1319024.html",
+            "clause": "2026-11-11 修复条目确认悬身拳法与断水双诀；2026-09-24 确认破竹·樽",
+            "published_at": "2026-11-06"
+          }
+        ],
+        "known_limitations": [
+          "流派与武学名称经官方公告确认，115 阶倾觞/盈盏套与技能数值待独立采集。"
+        ]
+      }
+    }
+  ],
+  "custom_dual_rules": {
+    "allow_cross_attribute_family": true,
+    "allow_same_weapon_subtype": true,
+    "require_distinct_martial_arts": true,
+    "require_distinct_equipment_ids": true,
+    "default_numeric_validation_status": "unverified",
+    "default_evaluation_tier": "TIER_3_PROXY"
+  }
+}

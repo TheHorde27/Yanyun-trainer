@@ -1,0 +1,552 @@
+{
+  "schema_version": "1.0.0",
+  "_meta": {
+    "rule_ids": [
+      "RULE-002",
+      "RULE-003",
+      "RULE-004",
+      "RULE-005",
+      "RULE-006",
+      "RULE-007",
+      "RULE-008",
+      "RULE-009a",
+      "RULE-009b",
+      "RULE-009c",
+      "RULE-010",
+      "RULE-011",
+      "RULE-012",
+      "RULE-013",
+      "RULE-014",
+      "RULE-016",
+      "RULE-017",
+      "RULE-018",
+      "RULE-021"
+    ],
+    "server": "CN",
+    "game_version": "2.9.5B",
+    "tier": 115,
+    "validation_status": "OFFICIAL",
+    "sources": [
+      {
+        "source_type": "OFFICIAL_ANNOUNCEMENT",
+        "label": "2026-03-27 官网公告（2.5.5B）",
+        "url": "https://www.yysls.cn/news/official/20260327/37780_1293508.html",
+        "clause": "培养优化模块第 1-3 条、养成减负模块第 2 条",
+        "published_at": "2026-03-27"
+      },
+      {
+        "source_type": "OFFICIAL_ANNOUNCEMENT",
+        "label": "2026-06-26 官网公告（2.7.0A）",
+        "url": "https://www.yysls.cn/news/official/20260629/37780_1305936.html",
+        "clause": "痛点优化第 1-5 条",
+        "published_at": "2026-06-29"
+      },
+      {
+        "source_type": "OFFICIAL_ANNOUNCEMENT",
+        "label": "2026-09-25 官网公告（2.8.5 / 115阶）",
+        "url": "https://www.yysls.cn/news/official/20260925/37780_1315086.html",
+        "clause": "培养体验优化第 1-6 条",
+        "published_at": "2026-09-25"
+      },
+      {
+        "source_type": "OFFICIAL_ANNOUNCEMENT",
+        "label": "2026-09-29 官网在线修复（105->115 承音反例）",
+        "url": "https://www.yysls.cn/news/update/20260929/40412_1315311.html",
+        "clause": "2026-09-24 优化修复一览第 5 条",
+        "published_at": "2026-09-29"
+      }
+    ],
+    "known_limitations": [
+      "本文件仅录入已有充分证据支持的机制边界；全部缺独立证据的国服 115 阶数值参数在 pending_numeric_parameters 中显式保持 null。"
+    ]
+  },
+  "equipment_structure": {
+    "_meta": {
+      "rule_ids": ["RULE-002", "RULE-003"],
+      "server": "CN",
+      "game_version": "2.9.5B",
+      "tier": "ALL",
+      "validation_status": "REPRODUCIBLE_TEST",
+      "sources": [
+        {
+          "source_type": "OSS_COMMIT",
+          "label": "where-winds-meet-dps (MIT) 槽位结构",
+          "repo_url": "https://github.com/M1zuke/where-winds-meet-dps",
+          "commit_sha": "362db6e9ebcfff523d5e84fa04444374483826f6",
+          "file_path": "src/engine/setBonuses.ts",
+          "lines": "L78-L99"
+        },
+        {
+          "source_type": "OSS_COMMIT",
+          "label": "yysls-equip-exporter (MIT) 词条与槽位结构",
+          "repo_url": "https://github.com/guch8017/yysls-equip-exporter",
+          "commit_sha": "666b7f578ba4c31b375d20df989ebe66a11f8b8a",
+          "file_path": "src/export/leoq7.rs",
+          "lines": "L199-L254"
+        }
+      ],
+      "known_limitations": [
+        "115 阶 2 件套均值阶梯表仍待独立实测核验。"
+      ]
+    },
+    "total_slots": 10,
+    "left_attack_slots": ["main_weapon", "sub_weapon", "ring", "pendant"],
+    "right_armor_slots": ["head", "chest", "leg", "wrist"],
+    "auxiliary_slots": ["bow", "thumb_ring"],
+    "legal_set_shapes": ["4", "2+2", "2+1+1", "1+1+1+1"],
+    "gold_affix_structure": {
+      "initial_count": 1,
+      "max_tuned_count": 4,
+      "max_dingyin_count": 1
+    },
+    "purple_max_tuned_slots": 3
+  },
+  "affix_rules": {
+    "_meta": {
+      "rule_ids": ["RULE-004", "RULE-005", "RULE-008"],
+      "server": "CN",
+      "game_version": "2.9.5B",
+      "tier": 115,
+      "validation_status": "OFFICIAL",
+      "sources": [
+        {
+          "source_type": "OFFICIAL_ANNOUNCEMENT",
+          "label": "2026-09-25 官网公告（胫腕去体、全奇术增伤合并）",
+          "url": "https://www.yysls.cn/news/official/20260925/37780_1315086.html",
+          "clause": "培养体验优化第 2、4 条",
+          "published_at": "2026-09-25"
+        },
+        {
+          "source_type": "IN_GAME_OBSERVATION",
+          "label": "游戏内单件排重与跨件叠加规则",
+          "note": "单件 4 调律互不重复，可与首词条重复 1 次；跨装备同类词条合法叠加。"
+        }
+      ],
+      "known_limitations": [
+        "各部位完整首词条清单及双枪双槽同名武学增伤叠加规则待实机确认。"
+      ]
+    },
+    "single_item_tuned_affixes_distinct": true,
+    "single_item_can_repeat_initial_affix_once": true,
+    "cross_equipment_same_affix_stacking_legal": true,
+    "tier_115_leg_wrist_removed_initial_stats": ["body"],
+    "tier_115_mystic_dmg_merged_into": "all_mystic_dmg_bonus",
+    "chengyin_cap_factor_reference": {
+      "_meta": {
+        "rule_ids": ["RULE-007"],
+        "server": "GLOBAL",
+        "game_version": "BT19 (<=100阶外服锚点)",
+        "tier": 100,
+        "validation_status": "REPRODUCIBLE_TEST",
+        "sources": [
+          {
+            "source_type": "OSS_COMMIT",
+            "label": "where-winds-meet-dps (MIT) RELAYED_FACTOR = 0.94",
+            "repo_url": "https://github.com/M1zuke/where-winds-meet-dps",
+            "commit_sha": "362db6e9ebcfff523d5e84fa04444374483826f6",
+            "file_path": "src/engine/gearStats.ts",
+            "lines": "L11-L20"
+          }
+        ],
+        "known_limitations": [
+          "仅在外服 <=100 阶验证，国服 115 阶须经采样 3 复验后方可作为硬止损依据。"
+        ]
+      },
+      "factor": 0.94
+    }
+  },
+  "transmutation_rules": {
+    "_meta": {
+      "rule_ids": ["RULE-009a", "RULE-009b", "RULE-009c", "RULE-014"],
+      "server": "CN",
+      "game_version": "2.9.5B",
+      "tier": 115,
+      "validation_status": "OFFICIAL",
+      "sources": [
+        {
+          "source_type": "OFFICIAL_ANNOUNCEMENT",
+          "label": "2026-03-27 官网公告",
+          "url": "https://www.yysls.cn/news/official/20260327/37780_1293508.html",
+          "clause": "培养优化模块第 1-3 条、养成减负第 2 条",
+          "published_at": "2026-03-27"
+        },
+        {
+          "source_type": "OFFICIAL_ANNOUNCEMENT",
+          "label": "2026-06-26 官网公告",
+          "url": "https://www.yysls.cn/news/official/20260629/37780_1305936.html",
+          "clause": "痛点优化第 1-5 条",
+          "published_at": "2026-06-29"
+        },
+        {
+          "source_type": "OFFICIAL_ANNOUNCEMENT",
+          "label": "2026-09-25 官网公告",
+          "url": "https://www.yysls.cn/news/official/20260925/37780_1315086.html",
+          "clause": "培养体验优化第 6 条（冷却 3 天）",
+          "published_at": "2026-09-25"
+        },
+        {
+          "source_type": "OFFICIAL_ANNOUNCEMENT",
+          "label": "2026-09-29 官网在线修复",
+          "url": "https://www.yysls.cn/news/update/20260929/40412_1315311.html",
+          "clause": "2026-09-24 优化修复一览第 5 条（105->115 承音反例）",
+          "published_at": "2026-09-29"
+        }
+      ],
+      "known_limitations": [
+        "各流派 6 词条预览名单、空池重置与承音装多次修正规则仍待实机核验。"
+      ]
+    },
+    "unified_library_size": 6,
+    "first_transmute": {
+      "_meta": {
+        "rule_ids": ["RULE-009a"],
+        "server": "CN",
+        "game_version": "2.9.5B",
+        "tier": "ALL",
+        "validation_status": "OFFICIAL",
+        "sources": [
+          {
+            "source_type": "OFFICIAL_ANNOUNCEMENT",
+            "label": "2026-03-27 官网公告（首次转律 6 词条库）",
+            "url": "https://www.yysls.cn/news/official/20260327/37780_1293508.html",
+            "clause": "培养优化模块第 2 条",
+            "published_at": "2026-03-27"
+          }
+        ],
+        "known_limitations": [
+          "仅 CONFIRMED_NEVER_TRANSMUTED 可走首次转律；transmute_history=[] 不可单独证明从未转律。"
+        ]
+      },
+      "requires_non_chengyin": true,
+      "requires_transmute_status": "CONFIRMED_NEVER_TRANSMUTED"
+    },
+    "transmute_correction": {
+      "_meta": {
+        "rule_ids": ["RULE-009b"],
+        "server": "CN",
+        "game_version": "2.9.5B",
+        "tier": 115,
+        "validation_status": "OFFICIAL",
+        "sources": [
+          {
+            "source_type": "OFFICIAL_ANNOUNCEMENT",
+            "label": "2026-03-27 官网公告（转律修正排除规则）",
+            "url": "https://www.yysls.cn/news/official/20260327/37780_1293508.html",
+            "clause": "培养优化模块第 3 条",
+            "published_at": "2026-03-27"
+          },
+          {
+            "source_type": "OFFICIAL_ANNOUNCEMENT",
+            "label": "2026-09-25 官网公告（冷却降至 3 天）",
+            "url": "https://www.yysls.cn/news/official/20260925/37780_1315086.html",
+            "clause": "培养体验优化第 6 条",
+            "published_at": "2026-09-25"
+          }
+        ],
+        "known_limitations": [
+          "空池重置行为与承音装是否允许转律修正为 UNKNOWN；冷却或历史未录全时暂停付费推荐。"
+        ]
+      },
+      "requires_non_chengyin": true,
+      "min_current_tier": 105,
+      "excludes_current_affix": true,
+      "excludes_historical_transmuted_stats": true,
+      "unlimited_attempts": true,
+      "cooldown_days_cn_2_8_5_plus": 3
+    },
+    "post_chengyin_transmute": {
+      "_meta": {
+        "rule_ids": ["RULE-009c"],
+        "server": "CN",
+        "game_version": "2.9.5B",
+        "tier": 115,
+        "validation_status": "OFFICIAL",
+        "sources": [
+          {
+            "source_type": "OFFICIAL_ANNOUNCEMENT",
+            "label": "2026-06-26 官网公告（初始>=110阶承音转律）",
+            "url": "https://www.yysls.cn/news/official/20260629/37780_1305936.html",
+            "clause": "痛点优化第 4 条",
+            "published_at": "2026-06-29"
+          },
+          {
+            "source_type": "OFFICIAL_ANNOUNCEMENT",
+            "label": "2026-09-29 官网在线修复（105->115 反例）",
+            "url": "https://www.yysls.cn/news/update/20260929/40412_1315311.html",
+            "clause": "2026-09-24 修复第 5 条",
+            "published_at": "2026-09-29"
+          }
+        ],
+        "known_limitations": [
+          "origin_tier 缺失时严禁按 current_tier 放行。"
+        ]
+      },
+      "min_origin_tier": 110,
+      "origin_105_to_115_ineligible": true
+    },
+    "tuning_reset": {
+      "_meta": {
+        "rule_ids": ["RULE-014"],
+        "server": "CN",
+        "game_version": "2.9.5B",
+        "tier": 115,
+        "validation_status": "OFFICIAL",
+        "sources": [
+          {
+            "source_type": "OFFICIAL_ANNOUNCEMENT",
+            "label": "2026-03-27 官网公告（重置改消耗传律石）",
+            "url": "https://www.yysls.cn/news/official/20260327/37780_1293508.html",
+            "clause": "养成减负第 2 条",
+            "published_at": "2026-03-27"
+          },
+          {
+            "source_type": "OFFICIAL_ANNOUNCEMENT",
+            "label": "2026-09-25 官网公告（重置冷却降至 3 天）",
+            "url": "https://www.yysls.cn/news/official/20260925/37780_1315086.html",
+            "clause": "培养体验优化第 6 条",
+            "published_at": "2026-09-25"
+          }
+        ],
+        "known_limitations": [
+          "115 阶重置具体消耗与返还数值待采样 5 实测。"
+        ]
+      },
+      "cost_resource_code": "chuanlv_stone",
+      "cooldown_days_cn_2_8_5_plus": 3
+    },
+    "dingyin_swap": {
+      "_meta": {
+        "rule_ids": ["RULE-014"],
+        "server": "CN",
+        "game_version": "2.9.5B",
+        "tier": 115,
+        "validation_status": "OFFICIAL",
+        "sources": [
+          {
+            "source_type": "OFFICIAL_ANNOUNCEMENT",
+            "label": "2026-03-27 官网公告（定音互换）",
+            "url": "https://www.yysls.cn/news/official/20260327/37780_1293508.html",
+            "clause": "培养优化第 1 条",
+            "published_at": "2026-03-27"
+          }
+        ],
+        "known_limitations": [
+          "定音互换具体材料消耗数量待采样 5 实测。"
+        ]
+      },
+      "min_current_tier": 105,
+      "same_tier_and_slot_only": true
+    },
+    "historical_transmute_vault": {
+      "_meta": {
+        "rule_ids": ["RULE-009c"],
+        "server": "CN",
+        "game_version": "2.9.5B",
+        "tier": 115,
+        "validation_status": "OFFICIAL",
+        "sources": [
+          {
+            "source_type": "OFFICIAL_ANNOUNCEMENT",
+            "label": "2026-06-26 官网公告（历史转律储存及启用）",
+            "url": "https://www.yysls.cn/news/official/20260629/37780_1305936.html",
+            "clause": "痛点优化第 3 条",
+            "published_at": "2026-06-29"
+          }
+        ],
+        "known_limitations": [
+          "启用历史储存词条的具体切换材料消耗待实机确认。"
+        ]
+      },
+      "min_origin_tier": 110
+    }
+  },
+  "set_switching_rules": {
+    "_meta": {
+      "rule_ids": ["RULE-021"],
+      "server": "CN",
+      "game_version": "2.9.5B",
+      "tier": 115,
+      "validation_status": "OFFICIAL",
+      "sources": [
+        {
+          "source_type": "OFFICIAL_ANNOUNCEMENT",
+          "label": "2026-09-25 官网公告（已解锁套装免费切换）",
+          "url": "https://www.yysls.cn/news/official/20260925/37780_1315086.html",
+          "clause": "培养体验优化第 3 条",
+          "published_at": "2026-09-25"
+        }
+      ],
+      "known_limitations": [
+        "解锁全新套装不在免费切换范围内，需单独评估成本。"
+      ]
+    },
+    "free_unlocked_set_switching": true,
+    "preserved_on_chengyin": true,
+    "selection_scope": "loadout_slot_level"
+  },
+  "combat_math_scope": {
+    "_meta": {
+      "rule_ids": ["RULE-010", "RULE-011", "RULE-012", "RULE-013"],
+      "server": "GLOBAL",
+      "game_version": "BT19 (<=100阶外服锚点)",
+      "tier": 100,
+      "validation_status": "REPRODUCIBLE_TEST",
+      "sources": [
+        {
+          "source_type": "OSS_COMMIT",
+          "label": "where-winds-meet-dps (MIT) 通用伤害数学核",
+          "repo_url": "https://github.com/M1zuke/where-winds-meet-dps",
+          "commit_sha": "362db6e9ebcfff523d5e84fa04444374483826f6",
+          "file_path": "src/engine/formula.ts",
+          "lines": "L12-L25,L181-L293,L518-L560"
+        }
+      ],
+      "known_limitations": [
+        "仅支持国际服 <=100 阶已验证公式结构；国服 115 阶抗性 r、首领抗性与五维转化均待独立实测。"
+      ]
+    },
+    "validated_anchor_scope": "GLOBAL_BT19_UP_TO_TIER_100",
+    "effective_rate_caps": {
+      "precision": 1.0,
+      "crit": 0.8,
+      "affinity": 0.4
+    },
+    "multiplier_bounds": {
+      "crit_min": 1.35,
+      "crit_max": 2.5,
+      "affinity_min": 1.2,
+      "affinity_max": 2.3
+    },
+    "penetration_piecewise_thresholds": [-75, 0]
+  },
+  "pending_numeric_parameters": {
+    "affix_max_values_115": {
+      "_meta": {
+        "rule_ids": ["RULE-006"],
+        "server": "CN",
+        "game_version": "2.9.5B",
+        "tier": 115,
+        "validation_status": "PENDING_INDEPENDENT_VERIFICATION",
+        "sources": [],
+        "known_limitations": [
+          "国服 115 阶精确满值与基础白值尚未独立实采，禁止填默认值冒充事实。"
+        ]
+      },
+      "value": null,
+      "measurement_checklist_item": "采样 3：115 阶核心词条满值与承音 0.94 上限实机复验",
+      "pause_policy": "禁止触发依赖 115 阶绝对硬上限的 HARD_STOP_LOSS，统一降级为条件止损提示。"
+    },
+    "effective_rate_resistance_cn_115": {
+      "_meta": {
+        "rule_ids": ["RULE-010"],
+        "server": "CN",
+        "game_version": "2.9.5B",
+        "tier": 115,
+        "validation_status": "PENDING_INDEPENDENT_VERIFICATION",
+        "sources": [],
+        "known_limitations": [
+          "外服抗性系数不可直接套用于国服 115 阶，须由角色详情页白值与最终生效概率反算。"
+        ]
+      },
+      "value": null,
+      "measurement_checklist_item": "采样 2：115 阶三率白转黄抗性系数 r 实机反算",
+      "pause_policy": "缺实测 r 时禁止用未验证抗性宣称三率上限精确值。"
+    },
+    "tuning_material_costs_115": {
+      "_meta": {
+        "rule_ids": ["RULE-014"],
+        "server": "CN",
+        "game_version": "2.9.5B",
+        "tier": 115,
+        "validation_status": "PENDING_INDEPENDENT_VERIFICATION",
+        "sources": [],
+        "known_limitations": [
+          "115 阶各槽调律石/传律石/返还精确数字未采集前不可由全局规则表自动回答花多少。"
+        ]
+      },
+      "value": null,
+      "measurement_checklist_item": "采样 5：115 阶调律/重置/传律精确消耗与返还材料表",
+      "pause_policy": "无绑定当前装备与修订的 PLAYER_CONFIRMED_QUOTE 时返回 BLOCKED_COST_UNKNOWN 暂停付费建议。"
+    },
+    "five_stat_conversion_115": {
+      "_meta": {
+        "rule_ids": ["RULE-016"],
+        "server": "CN",
+        "game_version": "2.9.5B",
+        "tier": 115,
+        "validation_status": "UNKNOWN",
+        "sources": [],
+        "known_limitations": [
+          "96/100 阶旧五维换算比例不可盲目沿用至 115 阶。"
+        ]
+      },
+      "value": null,
+      "measurement_checklist_item": "采样 1：115 阶劲/敏/势/体/御精确换算系数与天赋阈值",
+      "pause_policy": "仅靠五维微差驱动的不可逆付费建议暂停并提示先采样校准。"
+    },
+    "tuning_probability_distribution": {
+      "_meta": {
+        "rule_ids": ["RULE-017"],
+        "server": "CN",
+        "game_version": "2.9.5B",
+        "tier": "ALL",
+        "validation_status": "UNKNOWN",
+        "sources": [],
+        "known_limitations": [
+          "官方未公布词条出货概率分布。"
+        ]
+      },
+      "value": null,
+      "measurement_checklist_item": "官方未公布；维持确定性风险规则与情景分析，绝不编造概率",
+      "pause_policy": "禁止输出任何期望抽数或概率推断措辞。"
+    },
+    "set_bonuses_115": {
+      "_meta": {
+        "rule_ids": ["RULE-018"],
+        "server": "CN",
+        "game_version": "2.9.5B",
+        "tier": 115,
+        "validation_status": "UNKNOWN",
+        "sources": [],
+        "known_limitations": [
+          "115 阶各套装（尤其新套）完整 2/4 件套数值缺独立实测。"
+        ]
+      },
+      "value": null,
+      "measurement_checklist_item": "采样 6：横刀与会意相关套装实机说明文字与后续其余套装采样",
+      "pause_policy": "跨套装对比仅作代理/差量提示，暂停推荐付费解锁全新未解锁套装。"
+    },
+    "transmute_empty_pool_reset_policy": {
+      "_meta": {
+        "rule_ids": ["RULE-009b"],
+        "server": "CN",
+        "game_version": "2.9.5B",
+        "tier": 115,
+        "validation_status": "UNKNOWN",
+        "sources": [],
+        "known_limitations": [
+          "排除当前与历史转出词条后候选集为空时的游戏内重置行为未见官方文字细则。"
+        ]
+      },
+      "value": null,
+      "measurement_checklist_item": "采样 4：转律排除耗尽后游戏内提示与池重置行为核实",
+      "pause_policy": "遇空池一律暂停转律推荐，并禁止跨多步空池边界宣称整件硬止损。"
+    },
+    "post_chengyin_correction_allowed": {
+      "_meta": {
+        "rule_ids": ["RULE-009b", "RULE-009c"],
+        "server": "CN",
+        "game_version": "2.9.5B",
+        "tier": 115,
+        "validation_status": "UNKNOWN",
+        "sources": [],
+        "known_limitations": [
+          "初始 >=110 阶承音装是否允许在承音后再次进行多次转律修正待游戏内实测。"
+        ]
+      },
+      "value": null,
+      "measurement_checklist_item": "采样 4：初始 >=110 阶承音装转律修正与冷却核实",
+      "pause_policy": "承音装再次转律修正一律暂停付费建议并提示核对游戏内界面。"
+    }
+  }
+}

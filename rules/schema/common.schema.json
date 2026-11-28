@@ -1,0 +1,182 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://yanyun-optimizer.local/schemas/common.schema.json",
+  "title": "Yanyun Optimizer Common Rule Definitions",
+  "$defs": {
+    "rule_id": {
+      "type": "string",
+      "pattern": "^RULE-[0-9]{3}[a-z]?$"
+    },
+    "server": {
+      "type": "string",
+      "enum": ["CN", "GLOBAL"]
+    },
+    "tier_scope": {
+      "oneOf": [
+        {
+          "type": "integer",
+          "minimum": 1
+        },
+        {
+          "type": "string",
+          "const": "ALL"
+        }
+      ]
+    },
+    "validation_status": {
+      "type": "string",
+      "enum": [
+        "OFFICIAL",
+        "IN_GAME_TEXT",
+        "REPRODUCIBLE_TEST",
+        "COMMUNITY_RESEARCH",
+        "PENDING_INDEPENDENT_VERIFICATION",
+        "UNVERIFIED_LORE",
+        "UNKNOWN"
+      ]
+    },
+    "path_numeric_status": {
+      "type": "string",
+      "enum": ["verified", "partial", "proxy_only", "unverified"]
+    },
+    "source_entry": {
+      "type": "object",
+      "required": ["source_type", "label"],
+      "additionalProperties": false,
+      "properties": {
+        "source_type": {
+          "type": "string",
+          "enum": [
+            "OFFICIAL_ANNOUNCEMENT",
+            "OSS_COMMIT",
+            "IN_GAME_OBSERVATION",
+            "REPRODUCIBLE_MEASUREMENT",
+            "COMMUNITY_REFERENCE"
+          ]
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "url": {
+          "type": "string",
+          "pattern": "^https://"
+        },
+        "clause": {
+          "type": "string",
+          "minLength": 1
+        },
+        "published_at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "repo_url": {
+          "type": "string",
+          "pattern": "^https://"
+        },
+        "commit_sha": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "file_path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "lines": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sample_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "note": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "source_type": { "const": "OFFICIAL_ANNOUNCEMENT" } },
+            "required": ["source_type"]
+          },
+          "then": {
+            "required": ["url", "clause"]
+          }
+        },
+        {
+          "if": {
+            "properties": { "source_type": { "const": "OSS_COMMIT" } },
+            "required": ["source_type"]
+          },
+          "then": {
+            "required": ["repo_url", "commit_sha", "file_path", "lines"]
+          }
+        },
+        {
+          "if": {
+            "properties": { "source_type": { "const": "REPRODUCIBLE_MEASUREMENT" } },
+            "required": ["source_type"]
+          },
+          "then": {
+            "required": ["sample_id"]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "source_type": {
+                "enum": ["IN_GAME_OBSERVATION", "COMMUNITY_REFERENCE"]
+              }
+            },
+            "required": ["source_type"]
+          },
+          "then": {
+            "required": ["note"]
+          }
+        }
+      ]
+    },
+    "rule_meta": {
+      "type": "object",
+      "required": [
+        "rule_ids",
+        "server",
+        "game_version",
+        "tier",
+        "validation_status",
+        "sources",
+        "known_limitations"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "rule_ids": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/rule_id" }
+        },
+        "server": { "$ref": "#/$defs/server" },
+        "game_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tier": { "$ref": "#/$defs/tier_scope" },
+        "validation_status": { "$ref": "#/$defs/validation_status" },
+        "sources": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/source_entry" }
+        },
+        "known_limitations": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    }
+  }
+}

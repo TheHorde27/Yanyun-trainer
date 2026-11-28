@@ -1,0 +1,41 @@
+{
+  "schema_version": "1.0.0",
+  "synthetic": true,
+  "_meta": {
+    "rule_ids": ["RULE-001", "RULE-002", "RULE-021"],
+    "server": "CN",
+    "game_version": "2.9.5B",
+    "tier": 115,
+    "validation_status": "UNKNOWN",
+    "sources": [
+      {
+        "source_type": "COMMUNITY_REFERENCE",
+        "label": "Synthetic MVP contract fixture (Hengdao / 裂石·钧)",
+        "note": "Explicitly synthetic configuration fixture for Sprint 1.1 schema & contract verification; NOT real game numeric evidence."
+      }
+    ],
+    "known_limitations": [
+      "Synthetic fixture only; must never enter production rules/ or substitute for real CN 115-tier sampling."
+    ]
+  },
+  "config_id": "synthetic-hengdao-lieshi-jun",
+  "name": "合成样例 · 横刀代表（裂石·钧 · 纯唐轴）",
+  "mode": "official",
+  "path_id": "lieshi_jun",
+  "sub_build_id": "pure_hengdao",
+  "main_martial_art_id": "zhanxue_hengdao",
+  "sub_martial_art_id": "shifang_modao",
+  "scene": "PVE_RAID",
+  "weapons": {
+    "main_weapon_subtype": "hengdao",
+    "sub_weapon_subtype": "modao",
+    "main_equipment_id": "syn-eq-hengdao-01",
+    "sub_equipment_id": "syn-eq-modao-01"
+  },
+  "numeric_validation_status": "unverified",
+  "synthetic_notes": "Used solely to verify official martial path schema, weapon pairing, and synthetic isolation contracts.",
+  "synthetic_scenario_data": {
+    "representative_role": "REPRESENTATIVE_HENGDAO",
+    "real_sample_status": "PENDING_REAL_DATA_CAPTURE"
+  }
+}

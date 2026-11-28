@@ -12,7 +12,8 @@
 
 1. **Layer 1（完整配装面板聚合与基准分级）**：读取目标 `Loadout` 的全部有效引用 `(equipment_id, selected_set_id)`（校验 `selected_set_id in equipment.unlocked_set_ids` 且 `lifecycle_status == IN_INVENTORY`），按 `BaseStatSnapshot` 模式处理：
    - `DERIVED_BASE`：基于绑定穿戴快照反推底子，聚合白值、词条、2/4 件套、心法与五维转化，严防面板与穿戴装备双计；
-   - `PARTIAL_BASELINE`：仅对玩家已录入游戏内实测基准的维度执行上限与溢出判定，其余维度标注待核对；
+   - `PARTIAL_BASELINE`：仅对玩家已录入游戏内实测基准的维度执行上限与溢出判定，其余维度标注待核对。**局部面板截断边界（Sprint 1.3 实施，`AC-052`）**：若仅录入了被上限截断后的显示值（例如「有效精准 = `100%`」），**无法判断减少精准后是否仍达标**；凡涉及精准/会心/会意溢出诊断或降档/替换掉对应词条的建议，必须取得上限前数值（如白值精准与抗性 $r$，或足以推导上限前值的完整字段），否则返回 `pending_verification_reasons`（如 `CLAMPED_EFFECTIVE_PRECISION_CANNOT_PROVE_OVERFLOW`）并暂停该类降档/溢出建议。
+     - **`synthetic` 局部截断反例（`synthetic: true`）**：设合成抗性 $r = 1.0$、有效精准公式 $\min((w - 0.65)/(1 + r) + 0.65,\; 1.00)$（白值 $w \ge 1.35$ 即显示截断为 `100%`）。面板甲白精准 $w = 1.36$（上限前 `100.5%`，截断显示 `100%`）、面板乙白精准 $w = 1.48$（上限前 `106.5%`，截断显示 `100%`）。同时减掉同一条 `-6%` 白精准词条后：面板甲降至 $w = 1.30 \Rightarrow$ 有效精准 **`97.5% < 100%`**（不再达标），面板乙降至 $w = 1.42 \Rightarrow$ 有效精准 **`103.5%` → 截断仍为 `100%`**（仍达标）。仅凭两面板共同的截断显示值 `100%` 绝不可得出“可安全卸下精准”的结论。
    - `DELTA_ONLY`（无基准面板）：最低输入为当前穿戴配装与候选装备，**仅输出确定性属性差量、套装激活变化与资产保护信息**；凡涉及有效精准 100% 上限、会心 80%/会意 40% 上限、百暴挤占、净穿透分段或绝对边际收益的判定，必须返回 `pending_verification_reasons` 并暂停依赖这些阈值的付费建议。
 2. **Layer 2（有效战斗面板与诊断）**：在唯一转换点执行白值→黄值抗性折算（`RULE-010`）、三率上限（100%/80%/40%）、直接率叠加、百暴挤占、穿透分段（`RULE-012`）与五维天赋上限诊断。
 3. **Layer 3（分级收益评估与动态有限差分）**：
@@ -62,7 +63,7 @@ $$S = \big(\mathcal{E},\; \mathcal{L},\; L_{\text{active}},\; B_{\text{snap}},\;
 | 动作类型 | 最低必需输入 | 缺失时的暂停范围 | 仍可正常执行的功能 |
 | :--- | :--- | :--- | :--- |
 | **零消耗换装 / 切换已解锁套装** | 目标配装、`unlocked_set_ids`、候选装备词条；若涉及上限/溢出排序则需对应基准面板 | 缺基准面板时暂停“宣称解决精准/百暴溢出”的排序结论，返回 `pending_verification_reasons` | 资产保护、已解锁套装校验、确定性属性差量与套装变化展示 |
-| **单步调律（`TUNE_NEXT_SLOT`）** | 装备等阶/品质/当前已调槽位、**匹配 `(server, game_version, current_tier, rarity, slot_type, target_slot_index)` 的单步成本（`VERIFIED_RULE_TABLE` 或 `PLAYER_CONFIRMED_QUOTE`）**、库存/保留量/本轮剩余预算、基准面板（若涉及溢出/边际收益排序） | 成本未知（`BLOCKED_COST_UNKNOWN`）或依赖的基准面板/关键规则参数缺失时，**暂停该步付费推荐**并列明需核对项 | 装备台账、保护过滤、免费换装/切套装、纯属性差量展示 |
+| **单步调律（`TUNE_NEXT_SLOT`）** | 装备等阶/品质/当前已调槽位、**有效单步成本来源**：匹配 `(server, game_version, current_tier, rarity, slot_type, target_slot_index)` 的 `VERIFIED_RULE_TABLE`，或**严格绑定当前 `(equipment_id, applicable_equipment_revision_id, server, game_version, operation_type, target_slot_index)` 的 `PLAYER_CONFIRMED_QUOTE`**（同规格另一件装备不可沿用，装备状态变化后须重确认）、库存/保留量/本轮剩余预算、基准面板（若涉及溢出/降档则需上限前值） | 成本未知/玩家报价失效或不匹配目标装备（`BLOCKED_COST_UNKNOWN` / `BLOCKED_COST_QUOTE_STALE`）或依赖的基准面板/关键规则参数缺失时，**暂停该步付费推荐**并列明需核对项 | 装备台账、保护过滤、免费换装/切套装、纯属性差量展示 |
 | **首次转律（`FIRST_TRANSMUTE`）** | `is_chengyin == False`、**`transmute_status == CONFIRMED_NEVER_TRANSMUTED`**（绝不仅凭 `transmute_history == []` 放行！）、已占词条完整、匹配单步成本、转律石有效可用余额 $\ge$ 成本 | 状态为 `UNKNOWN` 或 `TRANSMUTED` 时禁止走首次转律；缺成本或关键参数时暂停付费推荐 | 其他非转律合法分析与资产管理 |
 | **转律修正（`TRANSMUTE_CORRECTION`）** | `is_chengyin == False`、`current_tier >= 105`、`transmute_status == TRANSMUTED`、明确 `transmuted_slot_index`、**冷却已证实就绪**（`cooldown_evidence in {KNOWN_TIMESTAMP 且已满冷却, USER_CONFIRMED_READY}`）、**结果池已证实完备**（`transmute_history_completeness == COMPLETE` 或存在当前修订有效的 `in_game_preview_pool`）、匹配成本与可用余额 | 见 `[转]` 但历史为空/不全或冷却未知时，**禁止按首次转律处理、禁止假定冷却结束、禁止枚举完整 6 词条池**，立即暂停付费推荐并提示核对游戏内「转律结果预览」与冷却；候选池为空或冷却中同样暂停 | 装备历史留痕、保护过滤、其他部位/非转律规划 |
 | **承音后转律（`POST_CHENGYIN_TRANSMUTE`）** | `is_chengyin == True`、明确 `origin_tier >= 110`（`origin_tier == 105 → 115` 明确判 `INELIGIBLE`）、转律状态/池/冷却证据齐全、匹配成本与可用余额 | `origin_tier is None`、承音后再次修正（`RULE-009b` 未核验）或成本未知时暂停付费推荐 | 承音装属性展示与配装计算 |
@@ -76,7 +77,7 @@ $$S = \big(\mathcal{E},\; \mathcal{L},\; L_{\text{active}},\; B_{\text{snap}},\;
 1. **本轮剩余预算与库存/保留量联合校验**：对每类消耗资源 $r$，要求
    $$\text{cost}(a, r) \le \min\big(\max(0, R(r) - R_{\text{floor}}(r)),\; \Sigma_{\text{session}}.\text{remaining\_budget}(r)\big)$$
    一旦本轮累计实耗达到或超过 `initial_budget`（`remaining_budget == 0`），**禁止继续推荐消耗该材料**，无论仓库库存还有多少，直至玩家显式调整本轮预算或开启新一轮会话；
-2. **单步成本溯源校验**：`cost(a)` 必须来自匹配的 `VERIFIED_RULE_TABLE` 或 `PLAYER_CONFIRMED_QUOTE`，否则判 `BLOCKED_COST_UNKNOWN` 暂停推荐；
+2. **单步成本溯源校验**：`cost(a)` 必须来自匹配的 `VERIFIED_RULE_TABLE`（按全局规格键匹配）或绑定当前 `(equipment_id, applicable_equipment_revision_id, server, game_version, operation_type, target_slot_index)` 的有效 `PLAYER_CONFIRMED_QUOTE`（同规格另一件装备不可沿用，状态变更后失效），否则判 `BLOCKED_COST_UNKNOWN` / `BLOCKED_COST_QUOTE_STALE` 暂停推荐；
 3. **素材独占与保护校验**：若 $a$ 消耗素材装备 $e_{\text{mat}}$，必须满足 `is_eligible_material_candidate(e_mat, S) == True`（[domain-model-and-persistence.md](./domain-model-and-persistence.md) 第 3.2 节完整 8 条契约），且同一确定性序列中同一素材仅消耗一次；
 4. **操作资格、历史完整性、冷却与基准面板校验**：严格按第 3.2.1 节最低输入契约执行，任一前置缺失均输出结构化阻塞原因与需核对清单；
 5. **证据完备性校验**：关键收益参数缺失时按 [rules-evidence-registry.md](../02-research/rules-evidence-registry.md) 第 3 节降级或暂停。

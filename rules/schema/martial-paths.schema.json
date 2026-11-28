@@ -1,0 +1,147 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://yanyun-optimizer.local/schemas/martial-paths.schema.json",
+  "title": "Yanyun Optimizer Martial Paths & Custom Dual-Weapon Catalog Schema",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "_meta",
+    "attribute_families",
+    "weapon_subtypes",
+    "martial_arts",
+    "official_paths",
+    "custom_dual_rules"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "type": "string", "const": "1.0.0" },
+    "_meta": { "$ref": "common.schema.json#/$defs/rule_meta" },
+    "attribute_families": {
+      "type": "array",
+      "minItems": 4,
+      "items": {
+        "type": "object",
+        "required": ["id", "name_zh", "transmute_library_tendency"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-z_]+$" },
+          "name_zh": { "type": "string", "minLength": 1 },
+          "transmute_library_tendency": {
+            "type": "string",
+            "enum": ["affinity", "crit"]
+          }
+        }
+      }
+    },
+    "weapon_subtypes": {
+      "type": "array",
+      "minItems": 10,
+      "items": {
+        "type": "object",
+        "required": ["id", "name_zh"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-z_]+$" },
+          "name_zh": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "martial_arts": {
+      "type": "array",
+      "minItems": 24,
+      "items": {
+        "type": "object",
+        "required": ["id", "name_zh", "weapon_subtype", "attribute_family", "official_path_id"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-z0-9_]+$" },
+          "name_zh": { "type": "string", "minLength": 1 },
+          "weapon_subtype": { "type": "string", "pattern": "^[a-z_]+$" },
+          "attribute_family": { "type": "string", "pattern": "^[a-z_]+$" },
+          "official_path_id": { "type": "string", "pattern": "^[a-z_]+$" }
+        }
+      }
+    },
+    "official_paths": {
+      "type": "array",
+      "minItems": 12,
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "name_zh",
+          "attribute_family",
+          "main_martial_art_id",
+          "sub_martial_art_id",
+          "weapon_pair",
+          "allows_same_weapon_subtype",
+          "sub_builds",
+          "numeric_validation_status",
+          "evaluation_tier_cap",
+          "_meta"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-z_]+$" },
+          "name_zh": { "type": "string", "minLength": 1 },
+          "attribute_family": { "type": "string", "pattern": "^[a-z_]+$" },
+          "main_martial_art_id": { "type": "string", "pattern": "^[a-z0-9_]+$" },
+          "sub_martial_art_id": { "type": "string", "pattern": "^[a-z0-9_]+$" },
+          "weapon_pair": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": { "type": "string", "pattern": "^[a-z_]+$" }
+          },
+          "allows_same_weapon_subtype": { "type": "boolean" },
+          "sub_builds": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["id", "name_zh"],
+              "additionalProperties": false,
+              "properties": {
+                "id": { "type": "string", "pattern": "^[a-z0-9_]+$" },
+                "name_zh": { "type": "string", "minLength": 1 }
+              }
+            }
+          },
+          "numeric_validation_status": { "$ref": "common.schema.json#/$defs/path_numeric_status" },
+          "evaluation_tier_cap": {
+            "type": "string",
+            "enum": ["TIER_1_VERIFIED", "TIER_2_STATIC", "TIER_3_PROXY"]
+          },
+          "mvp_vertical_slice_role": {
+            "type": "string",
+            "enum": ["REPRESENTATIVE_HENGDAO", "REPRESENTATIVE_HUIYI", "CONFIG_SKELETON_ONLY"]
+          },
+          "_meta": { "$ref": "common.schema.json#/$defs/rule_meta" }
+        }
+      }
+    },
+    "custom_dual_rules": {
+      "type": "object",
+      "required": [
+        "allow_cross_attribute_family",
+        "allow_same_weapon_subtype",
+        "require_distinct_martial_arts",
+        "require_distinct_equipment_ids",
+        "default_numeric_validation_status",
+        "default_evaluation_tier"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "allow_cross_attribute_family": { "type": "boolean", "const": true },
+        "allow_same_weapon_subtype": { "type": "boolean", "const": true },
+        "require_distinct_martial_arts": { "type": "boolean", "const": true },
+        "require_distinct_equipment_ids": { "type": "boolean", "const": true },
+        "default_numeric_validation_status": { "$ref": "common.schema.json#/$defs/path_numeric_status" },
+        "default_evaluation_tier": {
+          "type": "string",
+          "enum": ["TIER_2_STATIC", "TIER_3_PROXY"]
+        }
+      }
+    }
+  }
+}

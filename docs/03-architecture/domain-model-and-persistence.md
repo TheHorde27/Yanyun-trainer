@@ -123,14 +123,17 @@ erDiagram
 
 ### 4.1 防重复计算与基准输入分级（`BaseStatSnapshot`）
 - **`DERIVED_BASE`（完整基准模式）**：导入角色完整总面板并绑定当时穿戴配装快照（含各槽 `selected_set_id`），反推 `base_panel = observed_panel − gear − static_inner_ways − static_set_2pc`；若出现负残差或显著异常立即拦截。
-- **`PARTIAL_BASELINE`（局部基准模式）**：玩家未导全总面板，但从游戏内「角色详情」录入了关键实测基准（如当前最终生效精准/会心/会意概率与外功区间），仅解锁被已录入基准覆盖的上限/溢出判断，其余维度显式标待核对。
+- **`PARTIAL_BASELINE`（局部基准模式）**：玩家未导全总面板，但从游戏内「角色详情」录入了关键实测基准（如当前最终生效精准/会心/会意概率与外功区间），仅解锁被已录入基准覆盖的上限/溢出判断，其余维度显式标待核对。**关键边界（Sprint 1.3 实施）**：仅有截断后显示的「有效精准 = `100%`」不足以判断减少精准后是否仍达标；凡涉及溢出判断或降档/卸下精准词条的建议，必须取得上限前数值（如白值精准与有效抗性 $r$，或足以推导上限前值的字段），否则返回待核对原因并暂停对应建议。
 - **`DELTA_ONLY`（无基准面板差量模式）**：仅有当前穿戴配装与候选装备（最低输入），缺失基准面板时**仅输出可确定的属性差量、套装变化与资产保护状态**；凡涉及有效精准 100% 上限、会心/会意上限、百暴挤占、净穿透分段或绝对边际收益的判断，必须返回 `pending_verification_reasons` 并暂停受影响的付费建议。
 
 ### 4.2 单步操作成本报价溯源（`ActionCostQuote`）
-回答「花多少」必须绑定可追踪的成本来源，且与 `(server, game_version, current_tier, rarity, slot_type, target_slot_index, operation_type)` 严格匹配：
-- `VERIFIED_RULE_TABLE`：来自 `rules/` 中对应 `rule_id` 已验证（`OFFICIAL` / `REPRODUCIBLE_TEST`）的精确材料表；
-- `PLAYER_CONFIRMED_QUOTE`：在 115 阶等精确材料表尚未补齐时，允许玩家录入从游戏内界面直接确认的**本次实际报价**，记录 `source = "PLAYER_CONFIRMED_IN_GAME_QUOTE"`、适用范围 `(server, game_version, current_tier, rarity, slot_type, target_slot_index, operation_type)` 与 `captured_at`，绝不伪装成已验证全局规则，也不跨版本/跨等阶/跨品质/跨槽位静默复用；
-- 若上述两类来源均缺失或不匹配，成本判定为 `COST_UNKNOWN`，暂停对应付费动作建议。
+回答「花多少」必须绑定可追踪的成本来源，严格区分两类匹配规则：
+- `VERIFIED_RULE_TABLE`（全局已验证规则表）：来自 `rules/` 中对应 `rule_id` 已验证（`OFFICIAL` / `REPRODUCIBLE_TEST`）的精确材料表，按全局匹配键 `(server, game_version, current_tier, rarity, slot_type, target_slot_index, operation_type)` 复用；
+- `PLAYER_CONFIRMED_QUOTE`（玩家游戏内单步确认报价，Sprint 1.3 实施）：在 115 阶等精确材料表尚未补齐时，允许玩家录入从游戏内界面直接确认的**本次实际报价**，记录 `source = "PLAYER_CONFIRMED_IN_GAME_QUOTE"` 与 `captured_at`，并**强制绑定到具体的 `(equipment_id, applicable_equipment_revision_id, server, game_version, operation_type, target_slot_index)`**：
+  - 同等阶/同品质/同槽位的**另一件装备严禁沿用**该玩家报价；
+  - 当该装备发生任何可能影响报价的状态变更（如调律新槽、承音、重置、转律导致 `equipment_revision_id` 变化）后，原玩家报价自动失效，必须重新确认；
+  - 绝不伪装成已验证全局规则。
+- 若上述两类来源均缺失、不匹配或已失效，成本判定为 `COST_UNKNOWN`，暂停对应付费动作建议。
 
 ### 4.3 三维资源口径与持久化本轮培养会话（`ResourceBalance` & `CultivationSession`）
 系统严格区分以下三个独立概念，绝不混用：
@@ -148,13 +151,14 @@ erDiagram
    - **跨反馈/刷新/重启持久化与结束条件**：反馈重算、页面刷新、应用重启以及重新生成规划（`POST /plan`）**必须继续读取当前 `ACTIVE` 会话的 `remaining_budget`**，**单纯重规划绝不恢复 `initial_budget`**！仅当玩家显式执行「调整本轮预算」（记录审计事件，保留 `spent_in_session` 并重算剩余额度）或「结束当前轮并开启新一轮会话」（原会话置 `CLOSED` 留档，新会话以新 `initial_budget` 与 `spent_in_session = 0` 启动）时，额度才发生变化。
    - 明确区分 `chuanlv_stone`（传律石，用于承音传律与调律重置）与 `transmute_stone`（转律石，用于首次转律与转律修正）。
 
-### 4.4 单一幂等反馈事务与偏离/超额记账
-- 所有实际操作反馈强制携带 `idempotency_key`（SQLite `UNIQUE` 约束），并在**单一 `BEGIN IMMEDIATE` WAL 事务**内原子执行：
+### 4.4 单一幂等反馈事务、延迟反馈归属与偏离/超额记账
+- 所有实际操作反馈强制携带 `idempotency_key`（SQLite `UNIQUE` 约束）与明确归属字段 `target_session_id`（Sprint 1.2 实施），并在**单一 `BEGIN IMMEDIATE` WAL 事务**内原子执行：
   1. 幂等查重：若 `idempotency_key` 已提交，直接返回原回执，库存、`spent_in_session`、装备修订与流水均不重复写入；
-  2. 更新装备状态（含玩家偏离建议改养其他装备、或二次强确认 `force_record_protected_consumption=true` 后如实记录受保护装备消耗并摘除配装引用）；
-  3. 按游戏内真实消耗扣减 `resource_balances.quantity`（若本地库存登记偏低导致余额不足，返回需先校对真实库存的警示，绝不静默写成负库存）；
-  4. **同步累加当前 `ACTIVE` 会话的 `session_budget_caps.spent_in_session += actual_spent`**（无论玩家按建议操作还是偏离建议自选操作，均如实记入本轮支出）；若 `spent_in_session > initial_budget`，**如实记账**（`remaining_budget = 0`、`overspent_amount = spent_in_session - initial_budget`），输出超额提示，并在后续重算中**立即停止推荐继续消耗该材料**；
-  5. 写入 `equipment_revisions` 与 `audit_events`，并递增 `characters.state_version += 1`（自动将旧 `DecisionPlan` 标为 `STALE`）。
+  2. **延迟反馈轮次归属校验**：实际支出按该操作实际发生时所属的 `target_session_id` 入账，而非一律记入当前最新 `ACTIVE` 轮次——例如在 A 轮完成调律、开启 B 轮后才补录该笔反馈时，仓库库存只扣减一次，支出记入 A 轮（更新 A 轮累计实耗与审计记录），**B 轮初始/已耗/剩余额度完全不变**；若系统无法自动确定操作归属轮次（如未绑定 `plan_id` 或时间跨轮次存疑），**必须暂停提交并由玩家显式指定归属轮次**（A 轮 / B 轮 / 轮次外历史补录），严禁静默猜测；
+  3. 更新装备状态（含玩家偏离建议改养其他装备、或二次强确认 `force_record_protected_consumption=true` 后如实记录受保护装备消耗并摘除配装引用）；
+  4. 按游戏内真实消耗扣减 `resource_balances.quantity`（若本地库存登记偏低导致余额不足，返回需先校对真实库存的警示，绝不静默写成负库存）；
+  5. **同步累加目标归属会话 `target_session_id` 的 `session_budget_caps.spent_in_session += actual_spent`**（无论玩家按建议操作还是偏离建议自选操作，均如实记入所属轮次支出）；若该轮次 `spent_in_session > initial_budget`，**如实记账**（`remaining_budget = 0`、`overspent_amount = spent_in_session - initial_budget`），输出超额提示，若为当前 `ACTIVE` 轮次则在后续重算中**立即停止推荐继续消耗该材料**；
+  6. 写入 `equipment_revisions` 与 `audit_events`，并递增 `characters.state_version += 1`（自动将旧 `DecisionPlan` 标为 `STALE`）。
 
 ---
 

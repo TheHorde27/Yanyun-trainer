@@ -31,17 +31,17 @@
   - `POST /api/v1/ocr/parse-equipment`, `POST /api/v1/characters/{id}/equipments/match-candidates`
   - `POST/PUT /api/v1/characters/{id}/loadouts`（含槽位级 `selected_set_id` 校验与同配装防重复 `equipment_id`）
   - `POST/GET/PATCH /api/v1/characters/{id}/sessions`（持久化 `CultivationSession`：开启新一轮、查询 `ACTIVE` 会话剩余额度、显式调整本轮预算、结束轮次）
-  - `POST/GET /api/v1/characters/{id}/cost-quotes`（录入并查询玩家游戏内确认的 `PLAYER_CONFIRMED_QUOTE`，强绑定服务器/版本/等阶/品质/槽位与适用范围）
+  - `POST/GET /api/v1/characters/{id}/cost-quotes`（录入并查询玩家游戏内确认的 `PLAYER_CONFIRMED_QUOTE`，**强制绑定具体 `equipment_id`、`applicable_equipment_revision_id`、服务器/版本、操作与目标槽位**；全局规则表匹配键独立保留）
   - `POST /api/v1/characters/{id}/optimize/loadout`（返回 `optimality_guarantee: EXACT | APPROXIMATE`）
   - `POST /api/v1/characters/{id}/plan`（只读；读取当前 `ACTIVE` 会话剩余预算，返回单步建议、成本来源、情景与条件分支、带证明范围的止损判定、阻塞/暂停原因与 `pending_verification_reasons`、`HOLD` 比较依据）
-  - `POST /api/v1/characters/{id}/feedback`（强制 `idempotency_key`；单一事务更新装备、库存与本轮累计实耗 `spent_in_session`；消耗受保护装备须显式 `force_record_protected_consumption: true`）
+  - `POST /api/v1/characters/{id}/feedback`（强制 `idempotency_key` 与 `target_session_id` 归属校验；单一事务更新装备、库存与归属轮次的 `spent_in_session`；消耗受保护装备须显式 `force_record_protected_consumption: true`）
   - `GET /api/v1/backup/export`, `POST /api/v1/backup/restore`（需 `acknowledge_local_only: true`）
 
 ---
 
-## 3. MVP 自动化验收标准矩阵（v3 完整版，共 50 项：`AC-001` ~ `AC-050`）
+## 3. MVP 自动化验收标准矩阵（Phase 1 完整版，共 53 项：`AC-001` ~ `AC-053`）
 
-> **状态说明**：以下全部用例均为 **Phase 1 计划实现的自动化验收规格（当前 Phase 0 尚未编写业务代码或运行业务测试）**。`AC-001` ~ `AC-044` 保持原编号稳定（其中 `AC-014`、`AC-034`、`AC-037`、`AC-038` 经 v3 修订），v3 新增 6 项编号为 `AC-045` ~ `AC-050` 并归入各自主题分区。凡涉及合成数字的算例均显式标注 `synthetic`；真实游戏闭环模板标为 `PENDING_REAL_DATA_CAPTURE`。
+> **状态说明**：截至 **Phase 1 / Sprint 1.1**，本轮仅授权并验收工程骨架、规则 Schema、全流派配置骨架与合成测试（`AC-043` 全项 + `AC-039` 配置骨架部分；**明确不提前宣称 `AC-039` 计算部分或其他 Sprint 用例通过**）。`AC-001` ~ `AC-050` 保持原编号稳定，随 Sprint 1.1 补录三条后续验收契约编号 `AC-051` ~ `AC-053`（业务实现分别落在 Sprint 1.2 与 Sprint 1.3）。凡涉及合成数字的算例均显式标注 `synthetic`；真实游戏闭环模板标为 `PENDING_REAL_DATA_CAPTURE`。
 
 ### A. 角色状态、持久化与导入消歧（`AC-001` ~ `AC-010`）
 | 编号 | 验收场景 | 初始状态与操作 | 期望结果 |
@@ -69,7 +69,7 @@
 | `AC-045` | **已见 `[转]` 但历史为空且冷却未知（v3 新增）** | **初始**：通过截图/补录导入非承音 115 阶装备 E，第 4 条词条识别到 `[转]`（`transmute_status=TRANSMUTED, transmuted_slot_index=4`），但 `transmute_history=[]`（`transmute_history_completeness=PARTIAL_OR_UNKNOWN`）、`last_transmute_at=None`（`cooldown_evidence=UNKNOWN`）；本轮转律石预算为 2。<br>**操作**：请求规划与转律评估 | ① **禁止按 `FIRST_TRANSMUTE` 处理**；② **禁止默认冷却已结束**；③ **禁止按完整 6 词条库枚举结果池**；④ 暂停该装备转律付费建议，返回 `BLOCKED_HISTORY_INCOMPLETE` 与 `BLOCKED_COOLDOWN_UNKNOWN`，明确提示核对游戏内「转律结果预览」与剩余冷却信息；⑤ 不阻断该装备展示与其他部位免费/合法分析 |
 | `AC-046` | **补齐转律预览与冷却信息后重新判定与恢复边界（v3 新增）** | **初始**：承接 `AC-045` 的装备 E。<br>**操作**：玩家核对游戏内界面后，提交冷却确认（`cooldown_evidence=USER_CONFIRMED_READY` 或填满 3 天的 `last_transmute_at`）并录入当前修订有效的「转律结果预览」候选集 `{会心率, 敏}`（或补全全部历史转出词条并标 `COMPLETE`），确认单步成本后重算规划 | ① 资格重新判定为 `ELIGIBLE`，候选池精准采用 `{会心率, 敏}`，**恢复当前一步 `TRANSMUTE_CORRECTION` 情景评估与单步建议**；② 明确声明**未恢复边界**：候选占比仅表示集合构成（非出货概率 `RULE-017`）、若仅提供当前一步预览且预算允许多步则仍禁止输出多步硬止损（`RULE-009b` 空池重置未验证） |
 
-### C. 完整配装重算、持久化本轮预算与多配装联动（`AC-017` ~ `AC-024`、`AC-049`）
+### C. 完整配装重算、持久化本轮预算与多配装联动（`AC-017` ~ `AC-024`、`AC-049`、`AC-051`）
 | 编号 | 验收场景 | 初始状态与操作 | 期望结果 |
 | :--- | :--- | :--- | :--- |
 | `AC-017` | **双候选同补精准缺口重算**（`synthetic`） | **初始**：角色有效精准 94%（缺口 6%），预算够做 2 次单步投入；候选头盔 H 与胸甲 C 各自单独补齐精准均可带来 `+4%` 收益。<br>**操作**：① 生成规划 P1（推荐先养 H）；② 玩家提交反馈 F1：H 实际摇出 `+12%` 白精准使有效精准达 100% 并扣减第 1 份材料；③ 重算规划 P2 | ① P1 自动标为 `STALE`；② P2 在完整新状态 $S_1$ 上重算，**C 的精准词条边际收益变为 `0`**，严禁沿用 $S_0$ 的旧 `+4%` 收益继续推荐为精准而养 C（转向其他短板或输出 `HOLD`） |
@@ -81,6 +81,7 @@
 | `AC-023` | **`HOLD_RESOURCES` 一等决策** | 所有合法付费操作单位成本风险收益均低于当前风险偏好门槛 $\theta_{\text{hold}}$（且无零成本换装提升） | 首要建议输出 `HOLD_RESOURCES`，明确展示对比基准与原因 |
 | `AC-024` | **反馈幂等防重复扣减** | 以相同 `idempotency_key` 连续提交两次相同操作反馈 | 库存仅扣减 1 次、本轮累计支出仅累加 1 次、装备修订与流水仅写入 1 条、两次返回一致结果 |
 | `AC-049` | **持久化本轮剩余预算延续、重启与超额记账（v3 新增）** | **初始**：某材料库存 `quantity=10`、`safety_floor=1`，开启 `ACTIVE` 培养会话设本轮预算上限 `initial_budget=2`（`spent_in_session=0, remaining_budget=2`）。<br>**操作**：① 第 1 步反馈（`idempotency_key=K1`）如实提交实耗 `2` 颗；② 立即重算规划；③ 模拟页面刷新并重启后端进程后再重算规划；④ 以相同 `idempotency_key=K1` 重复提交反馈；⑤ 另建子场景（本轮上限 `2` 颗），玩家偏离建议实耗 `3` 颗并提交反馈（`idempotency_key=K2`） | ① 第 1 步同一事务后库存为 `8`、`spent_in_session=2`、`remaining_budget=0`、`state_version + 1`；② 立即重算、刷新、重启后均继续读取 `remaining_budget=0`，**严禁恢复初始额度 2 或继续推荐消耗该材料**；③ 重复提交 `K1` 返回原回执，库存保持 `8`（只扣 1 次）、本轮已耗保持 `2`；④ 仅在玩家显式调整预算或开启新一轮后额度才变化；⑤ 偏离超额子场景中，如实记账库存 `7`、`spent_in_session=3`、`remaining_budget=0`、`overspent_amount=1` 并立即停止推荐继续消耗该材料 |
+| `AC-051` | **延迟反馈按所属 `session_id` 归属记账（Sprint 1.2 实现）** | **初始**：库存 `10` 颗；A 轮（`session_A`，上限 `2` 颗）完成 1 次实耗 `2` 颗调律但尚未录入软件；玩家结束 A 轮并开启 B 轮（`session_B`，上限 `3` 颗，`spent=0, remaining=3`）。<br>**操作**：① 在 B 轮活跃期补录 A 轮的延迟反馈（绑定 `target_session_id=session_A`，`idempotency_key=K_DELAY`）；② 另提交一笔未指明归属且无法自动判定轮次的延迟反馈 | ① 库存仅扣 1 次变为 `8`，支出 `2` 颗记入 A 轮（`session_A.spent_in_session=2`），**B 轮额度保持 `spent=0, remaining=3` 完全不变**；② 轮次无法自动确认的反馈被拒绝自动记账，要求玩家明确指定归属轮次后方可入账 |
 
 ### D. 保护已毕业与保留资产一致性（`AC-025` ~ `AC-028`，对应审核项 3）
 | 编号 | 验收场景 | 初始状态与操作 | 期望结果 |
@@ -103,7 +104,7 @@
 | `AC-036` | **作用域受限的严格合法上界可证明硬止损**（`synthetic`） | 在已验证合法上界前提下，明确证明范围 $\Pi$（预算、时间/冷却、允许动作、目标配装、基准），半成品 B 在 $\Pi$ 内全部合法可达状态的安全上界重算仍 `<= 当前件 A` | 允许输出 **`HARD_STOP_LOSS(scope = Π)`**，附可追踪上界构造明细与显式声明的证明覆盖范围 $\Pi$ |
 | `AC-050` | **多步合法转律修正可达反超反例（`synthetic`，v3 新增）** | 按 [calculation-and-optimization.md](../03-architecture/calculation-and-optimization.md) 第 4.3 节构造：证明范围 $\Pi$ 允许预算 `2` 颗转律石与 `4` 天时间窗口（冷却 `3` 天，允许 2 次合法修正）；第 1 次修正唯一合法上限 `99.20 <= 100.00` 无法反超基准 A，但第 2 次修正可达状态 `101.50 > 100.00` 能够反超 A | **严禁输出覆盖整件装备或覆盖 $\Pi$ 的 `HARD_STOP_LOSS`**；若仅检查单步须降级为 `CONDITIONAL_STOP_WARNING` 并标 `covered_scope="single_next_correction_only"`；若展开完整 2 步可达空间须识别上界 `101.50 > 100.00` 不触发硬止损 |
 
-### F. 双代表流派同契约闭环、成本/基准门禁与系统质量（`AC-037` ~ `AC-044`、`AC-047` ~ `AC-048`）
+### F. 双代表流派同契约闭环、成本/基准门禁与系统质量（`AC-037` ~ `AC-044`、`AC-047` ~ `AC-048`、`AC-052` ~ `AC-053`）
 | 编号 | 验收场景 | 初始状态与操作 | 期望结果 |
 | :--- | :--- | :--- | :--- |
 | `AC-037` | **横刀样例（`裂石·钧`）真实闭环模板 + 合成契约验证（v3 修订）** | ① **真实验收（`PENDING_REAL_DATA_CAPTURE`）**：按第 4.1 节横刀真实验收模板补齐实机采样后执行全流程；② **合成契约验证（`synthetic`）**：使用 `tests/fixtures/synthetic/hengdao_jue.json` 验证同契约闭环（含玩家确认单步成本报价、持久化本轮预算与反馈重算） | 合成夹具 100% 通过状态/成本/预算/失效重算契约（绝不标为真实验收通过）；待真实模板实采填入后方可执行真实单步闭环验收 |
@@ -116,6 +117,8 @@
 | `AC-044` | **关键路径 Playwright E2E** | 浏览器实跑（合成夹具）：建角（横刀+会意）→ 录装备/消歧 → 设本轮预算与单步报价 → 拿单步建议 → 填结果 → 校验失效、剩余预算延续与重算 | 端到端通过 |
 | `AC-047` | **单步成本未知暂停付费建议（v3 新增）** | **初始**：115 阶金装第 3 槽调律无已验证规则成本（`RULE-014` 待采），且玩家未录入匹配的 `PLAYER_CONFIRMED_QUOTE`（另造一个等阶/槽位不匹配的旧报价验证防串用）。<br>**操作**：请求单步培养规划、免费换装/切换已解锁套装、以及素材保护过滤 | ① 付费调律建议被暂停，返回 `BLOCKED_COST_UNKNOWN` 并列明需从游戏内界面确认的成本字段与适用范围，严禁编造「花多少」；② 误配槽位/等阶的旧报价不被静默复用；③ 零消耗换装、已解锁套装切换、属性差量与素材保护过滤 100% 正常执行 |
 | `AC-048` | **`DELTA_ONLY` 基准面板缺失降级与暂停（v3 新增）** | **初始**：角色仅有当前穿戴 8 件与候选装备（无任何 `BaseStatSnapshot` 基准面板），预算与单步成本报价均已提供。<br>**操作**：请求属性对比、套装变化、素材保护检查，以及依赖有效精准 100% 上限与百暴挤占边际收益的付费调律排序 | ① 确定性属性差量（如 `Δ最大外功`、`Δ白精准`）、2/4 件套激活变化与 8 条素材保护过滤 100% 正常输出；② 所有依赖绝对精准上限/三率溢出/百暴挤占/绝对边际收益的判断返回结构化 `pending_verification_reasons`（如 `MISSING_BASELINE_PANEL_PRECISION`）并暂停受影响的付费排序建议，提示补录完整面板或「角色详情」局部实测基准 |
+| `AC-052` | **局部面板截断值不足以证明溢出/降档反例（`synthetic`，Sprint 1.3 实现）** | 按 [calculation-and-optimization.md](../03-architecture/calculation-and-optimization.md) 第 1 节构造两套合成面板（`r=1.0`）：面板甲（白精准 `1.36`，上限前 `100.5%`）与面板乙（白精准 `1.48`，上限前 `106.5%`），二者在游戏内局部显示均为截断后的有效精准 **`100%`**。<br>**操作**：① 仅向引擎提供截断显示值 `100%`（无上限前白值），请求评估卸下/替换一条 `-6%` 白精准词条后是否仍达标；② 补齐白精准后对两面板分别重算 | ① 仅提供截断显示 `100%` 时，**禁止给出“减精准后仍达标/存在精准溢出”的降档建议**，返回 `pending_verification_reasons=["CLAMPED_EFFECTIVE_PRECISION_CANNOT_PROVE_OVERFLOW"]`；② 补齐上限前白精准后，准确区分面板甲降为 `97.5% < 100%`（不达标）而面板乙仍为截断 `100%`（达标） |
+| `AC-053` | **玩家确认单步报价绑定装备实体与修订（Sprint 1.3 实现）** | **初始**：115 阶金装头盔 `E1`（`revision_id=rev_1`）与同等阶/同品质/同槽位头盔 `E2`（`revision_id=rev_a`），均待调第 3 槽；玩家仅为 `E1@rev_1` 录入了 `PLAYER_CONFIRMED_QUOTE`。<br>**操作**：① 请求对 `E2` 规划第 3 槽调律；② 对 `E1` 执行一次影响报价的状态变更（如调律第 3 槽或重置使修订变为 `rev_2`）后，再次请求对 `E1` 规划付费操作；③ 另验证 `VERIFIED_RULE_TABLE` 仍按全局规格键匹配 | ① `E2` **禁止沿用** `E1` 的玩家报价，返回 `BLOCKED_COST_UNKNOWN`；② `E1` 修订变更为 `rev_2` 后原 `rev_1` 报价自动失效（`BLOCKED_COST_QUOTE_STALE`），必须重新确认方可放行；③ 若存在对应版本已验证的 `VERIFIED_RULE_TABLE`，其全局规则匹配逻辑独立正常工作 |
 
 ---
 
