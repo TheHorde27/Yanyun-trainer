@@ -17,6 +17,7 @@ from yanyun_optimizer.domain import (
     CostQuoteSource,
     CrossCharacterOwnershipError,
     DecisionPlanRecord,
+    DomainError,
     Equipment,
     EquipmentAffix,
     EquipmentMutation,
@@ -815,3 +816,218 @@ def test_idempotency_retry_vs_other_character_and_different_operation_conflict(
     assert exc_diff_op.value.code == "IDEMPOTENCY_KEY_CONFLICT_DIFFERENT_OPERATION"
     bal_a = repo.get_resource_balance(char_a, "lvzhun_stone", "115")
     assert bal_a is not None and bal_a.quantity == 9
+
+
+def test_utc_instant_ordering_blocks_older_tz_same_instant_and_invalid_timestamps(
+    tmp_path: Path,
+) -> None:
+    """P1-2: Compare feedback & session timestamps by UTC instant; block invalid/naive/tie."""
+    import sqlite3
+
+    db_path, repo, char_id, ring = _setup_character_and_ring(tmp_path)
+    repo.set_resource_balance(
+        ResourceBalance(char_id, "lvzhun_stone", "115", quantity=10, safety_floor=0)
+    )
+    session_a = repo.open_session(
+        character_id=char_id,
+        initial_caps=[("lvzhun_stone", "115", 2)],
+        goal_summary="A 轮",
+    )
+    repo.close_session(session_a.session_id, reason="CLOSE_A")
+    session_b = repo.open_session(
+        character_id=char_id,
+        initial_caps=[("lvzhun_stone", "115", 3)],
+        goal_summary="B 轮",
+    )
+
+    # 1) Submit newer result at 2026-11-29T00:30:00+00:00 (00:30 UTC)
+    newer_affixes = (
+        EquipmentAffix(AffixPositionKind.INITIAL, 0, "min_phys_atk", 50.0),
+        EquipmentAffix(AffixPositionKind.TUNED, 1, "crit_rate", 14.0, unit="percent"),
+        EquipmentAffix(AffixPositionKind.TUNED, 2, "max_phys_atk", 136.0),
+    )
+    newer_req = ActionFeedbackRequest(
+        idempotency_key="K_NEWER_UTC_0030",
+        character_id=char_id,
+        action_type=FeedbackActionType.TUNE_NEXT_SLOT,
+        target_session_id=session_b.session_id,
+        target_equipment_mutation=EquipmentMutation(
+            equipment_id=ring.equipment_id,
+            expected_equipment_revision_id=ring.revision_id,
+            new_affixes=newer_affixes,
+            tuned_count=2,
+        ),
+        resource_spends=(ResourceSpendItem("lvzhun_stone", "115", 1),),
+        occurred_at="2026-11-29T00:30:00+00:00",
+    )
+    rec_new = repo.submit_action_feedback(newer_req)
+    ring_after_new = repo.get_equipment(ring.equipment_id)
+    char_after_new = repo.get_character(char_id)
+    assert ring_after_new is not None and char_after_new is not None
+
+    # 2) Backfill OLDER result at 2026-11-29T08:00:00+08:00 (= 00:00 UTC < 00:30 UTC)
+    # Lexicographically "08:00+08:00" > "00:30+00:00", so only true UTC comparison blocks it!
+    with pytest.raises(EquipmentStateConflictError) as exc_older_tz:
+        repo.submit_action_feedback(
+            ActionFeedbackRequest(
+                idempotency_key="K_OLDER_CST_0800",
+                character_id=char_id,
+                action_type=FeedbackActionType.TUNE_NEXT_SLOT,
+                target_session_id=session_a.session_id,
+                target_equipment_mutation=EquipmentMutation(
+                    equipment_id=ring.equipment_id,
+                    new_affixes=(
+                        EquipmentAffix(AffixPositionKind.INITIAL, 0, "min_phys_atk", 50.0),
+                        EquipmentAffix(AffixPositionKind.TUNED, 1, "outer_def", 110.0),
+                    ),
+                    tuned_count=2,
+                ),
+                resource_spends=(ResourceSpendItem("lvzhun_stone", "115", 2),),
+                occurred_at="2026-11-29T08:00:00+08:00",
+            )
+        )
+    assert exc_older_tz.value.code == "DELAYED_EQUIPMENT_MUTATION_CONFLICT"
+
+    # 3) Same UTC instant (2026-11-29T08:30:00+08:00 == 00:30 UTC) with different key -> tie error
+    with pytest.raises(EquipmentStateConflictError) as exc_same_instant:
+        repo.submit_action_feedback(
+            ActionFeedbackRequest(
+                idempotency_key="K_SAME_INSTANT_CST_0830",
+                character_id=char_id,
+                action_type=FeedbackActionType.TUNE_NEXT_SLOT,
+                target_session_id=session_b.session_id,
+                target_equipment_mutation=EquipmentMutation(
+                    equipment_id=ring.equipment_id,
+                    tuned_count=3,
+                ),
+                resource_spends=(ResourceSpendItem("lvzhun_stone", "115", 1),),
+                occurred_at="2026-11-29T08:30:00+08:00",
+            )
+        )
+    assert exc_same_instant.value.code == "AMBIGUOUS_FEEDBACK_ORDER_CONFLICT"
+
+    # 4) Invalid and naive (no timezone) timestamps must be rejected with zero side effects
+    for bad_ts, expected_code in (
+        ("not-a-timestamp", "INVALID_TIMESTAMP"),
+        ("", "INVALID_TIMESTAMP"),
+        ("2026-11-29T08:00:00", "MISSING_TIMEZONE_OFFSET"),
+        ("2026-11-29", "MISSING_TIMEZONE_OFFSET"),
+    ):
+        with pytest.raises(DomainError) as exc_ts:
+            repo.submit_action_feedback(
+                ActionFeedbackRequest(
+                    idempotency_key=f"K_BAD_TS_{expected_code}_{bad_ts}",
+                    character_id=char_id,
+                    action_type=FeedbackActionType.TUNE_NEXT_SLOT,
+                    target_session_id=session_b.session_id,
+                    resource_spends=(ResourceSpendItem("lvzhun_stone", "115", 1),),
+                    occurred_at=bad_ts,
+                )
+            )
+        assert exc_ts.value.code == expected_code
+
+    # Verify affixes, revision, stock, session budgets, and state_version are 100% unchanged
+    ring_check = repo.get_equipment(ring.equipment_id)
+    bal_check = repo.get_resource_balance(char_id, "lvzhun_stone", "115")
+    sess_a_check = repo.get_session(session_a.session_id)
+    sess_b_check = repo.get_session(session_b.session_id)
+    char_check = repo.get_character(char_id)
+    assert ring_check is not None and ring_check.affixes == newer_affixes
+    assert ring_check.revision_id == ring_after_new.revision_id
+    assert bal_check is not None and bal_check.quantity == 9
+    assert sess_a_check is not None and sess_b_check is not None
+    cap_a = sess_a_check.get_cap("lvzhun_stone", "115")
+    cap_b = sess_b_check.get_cap("lvzhun_stone", "115")
+    assert cap_a is not None and cap_a.spent_in_session == 0
+    assert cap_b is not None and cap_b.spent_in_session == 1
+    assert char_check is not None and char_check.state_version == char_after_new.state_version
+
+    # 5) Same request idempotent retry STILL succeeds without triggering tie conflict
+    replay = repo.submit_action_feedback(newer_req)
+    assert replay.replayed is True
+    assert replay.feedback_id == rec_new.feedback_id
+
+    # 6) AC-051 cross-round spend-only backfill at 2026-11-29T08:00:00+08:00 still books to A only
+    backfill_a = repo.submit_action_feedback(
+        ActionFeedbackRequest(
+            idempotency_key="K_AC051_CST_0800_SPEND_ONLY",
+            character_id=char_id,
+            action_type=FeedbackActionType.TUNE_NEXT_SLOT,
+            target_session_id=session_a.session_id,
+            target_equipment_mutation=None,
+            resource_spends=(ResourceSpendItem("lvzhun_stone", "115", 2),),
+            occurred_at="2026-11-29T08:00:00+08:00",
+        )
+    )
+    assert backfill_a.recorded_session_id == session_a.session_id
+    sess_a_after = repo.get_session(session_a.session_id)
+    sess_b_after = repo.get_session(session_b.session_id)
+    bal_after_bf = repo.get_resource_balance(char_id, "lvzhun_stone", "115")
+    assert sess_a_after is not None and sess_b_after is not None
+    cap_a_after = sess_a_after.get_cap("lvzhun_stone", "115")
+    cap_b_after = sess_b_after.get_cap("lvzhun_stone", "115")
+    assert cap_a_after is not None and cap_a_after.spent_in_session == 2
+    assert cap_b_after is not None and cap_b_after.spent_in_session == 1
+    assert bal_after_bf is not None and bal_after_bf.quantity == 7
+
+    # 7) Session attribution time comparison also normalizes timezones to UTC:
+    # Single active session created at 00:30+00:00 must reject auto-attribution of 08:00+08:00
+    char_tz = new_uuid7()
+    repo.save_character(Character(character_id=char_tz, name="时区归属侠"))
+    repo.set_resource_balance(
+        ResourceBalance(char_tz, "lvzhun_stone", "115", quantity=5, safety_floor=0)
+    )
+    only_sess = repo.open_session(
+        character_id=char_tz,
+        initial_caps=[("lvzhun_stone", "115", 3)],
+        goal_summary="单轮时区测试",
+    )
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            "UPDATE cultivation_sessions SET created_at = ? WHERE session_id = ?;",
+            ("2026-11-29T00:30:00+00:00", only_sess.session_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with pytest.raises(SessionAttributionRequiredError):
+        repo.submit_action_feedback(
+            ActionFeedbackRequest(
+                idempotency_key="K_TZ_PREDATES_SESSION",
+                character_id=char_tz,
+                action_type=FeedbackActionType.TUNE_NEXT_SLOT,
+                target_session_id=None,
+                resource_spends=(ResourceSpendItem("lvzhun_stone", "115", 1),),
+                occurred_at="2026-11-29T08:00:00+08:00",
+            )
+        )
+    bal_tz = repo.get_resource_balance(char_tz, "lvzhun_stone", "115")
+    assert bal_tz is not None and bal_tz.quantity == 5
+
+    # Reverse direction: session created at 08:30+08:00 (00:30 UTC), feedback at 00:45Z (00:45 UTC)
+    # Lexicographically "00:45Z" < "08:30+08:00", but true UTC instant is AFTER session start.
+    conn2 = sqlite3.connect(str(db_path))
+    try:
+        conn2.execute(
+            "UPDATE cultivation_sessions SET created_at = ? WHERE session_id = ?;",
+            ("2026-11-29T08:30:00+08:00", only_sess.session_id),
+        )
+        conn2.commit()
+    finally:
+        conn2.close()
+
+    ok_after_tz = repo.submit_action_feedback(
+        ActionFeedbackRequest(
+            idempotency_key="K_TZ_AFTER_SESSION_UTC",
+            character_id=char_tz,
+            action_type=FeedbackActionType.TUNE_NEXT_SLOT,
+            target_session_id=None,
+            resource_spends=(ResourceSpendItem("lvzhun_stone", "115", 1),),
+            occurred_at="2026-11-29T00:45:00Z",
+        )
+    )
+    assert ok_after_tz.recorded_session_id == only_sess.session_id
+    bal_tz_after = repo.get_resource_balance(char_tz, "lvzhun_stone", "115")
+    assert bal_tz_after is not None and bal_tz_after.quantity == 4

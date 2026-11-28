@@ -19,6 +19,7 @@ from yanyun_optimizer.adapters.sqlite.migrations import (
     MIGRATIONS,
     _split_sql_statements,
     apply_migrations,
+    apply_post_restore_data_backfills,
 )
 from yanyun_optimizer.domain.errors import BackupRestoreAcknowledgementError, DomainError
 from yanyun_optimizer.domain.ids import utc_now_iso
@@ -50,6 +51,7 @@ EXPORT_TABLE_ORDER: tuple[str, ...] = (
 
 REQUIRED_TABLES_BY_SCHEMA_VERSION: dict[int, tuple[str, ...]] = {
     1: EXPORT_TABLE_ORDER,
+    2: EXPORT_TABLE_ORDER,
 }
 
 
@@ -266,6 +268,21 @@ def _validate_backup_payload(payload: Mapping[str, Any]) -> tuple[int, tuple[str
                         f"'{bad_slot['equipment_id']}' owned by a different character."
                     ),
                 )
+        # Verify forward upgrade compatibility to LATEST_SCHEMA_VERSION in memory
+        for migration in MIGRATIONS:
+            if migration.version > schema_ver:
+                try:
+                    with immediate_transaction(mem_conn):
+                        for stmt in _split_sql_statements(migration.sql):
+                            mem_conn.execute(stmt)
+                except (sqlite3.IntegrityError, sqlite3.OperationalError) as exc:
+                    raise DomainError(
+                        code="INVALID_BACKUP_UPGRADE",
+                        message=(
+                            f"Failed dry-run upgrade of backup schema v{schema_ver} "
+                            f"to v{migration.version}: {exc}"
+                        ),
+                    ) from exc
     finally:
         mem_conn.close()
 
@@ -293,7 +310,7 @@ def restore_logical_json(
             ),
         )
 
-    _schema_ver, required_tables = _validate_backup_payload(payload)
+    schema_ver, required_tables = _validate_backup_payload(payload)
     tables_obj = payload["tables"]
 
     pre_restore_snapshot: Path | None = None
@@ -311,6 +328,7 @@ def restore_logical_json(
     try:
         with immediate_transaction(conn):
             counts = _load_rows_into_conn(conn, tables_obj, required_tables)
+            apply_post_restore_data_backfills(conn, from_version=schema_ver)
     finally:
         conn.close()
 

@@ -244,12 +244,10 @@ CREATE TABLE IF NOT EXISTS decision_plans (
 CREATE TABLE IF NOT EXISTS action_feedbacks (
     feedback_id TEXT PRIMARY KEY,
     idempotency_key TEXT NOT NULL UNIQUE,
-    request_fingerprint TEXT NOT NULL DEFAULT '',
     character_id TEXT NOT NULL,
     action_type TEXT NOT NULL,
     attribution_mode TEXT NOT NULL,
     target_session_id TEXT,
-    target_equipment_id TEXT,
     plan_id TEXT,
     notes TEXT NOT NULL DEFAULT '',
     occurred_at TEXT NOT NULL,
@@ -268,15 +266,47 @@ CREATE TABLE IF NOT EXISTS audit_events (
 );
 """
 
+V2_ACTION_FEEDBACK_BACKFILL_SQL = """
+UPDATE action_feedbacks
+SET target_equipment_id = json_extract(receipt_json, '$.updated_equipment_id')
+WHERE target_equipment_id IS NULL
+  AND json_valid(receipt_json)
+  AND json_extract(receipt_json, '$.updated_equipment_id') IS NOT NULL;
+"""
+
+V2_ACTION_FEEDBACK_METADATA_SQL = (
+    """
+ALTER TABLE action_feedbacks ADD COLUMN request_fingerprint TEXT NOT NULL DEFAULT '';
+ALTER TABLE action_feedbacks ADD COLUMN target_equipment_id TEXT;
+"""
+    + V2_ACTION_FEEDBACK_BACKFILL_SQL
+    + """
+CREATE INDEX IF NOT EXISTS idx_action_feedbacks_char_eq
+ON action_feedbacks(character_id, target_equipment_id);
+"""
+)
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(
         version=1,
         description="Initial Sprint 1.2 normalized schema with WAL, budgets, quotes, and audit",
         sql=V1_INITIAL_SCHEMA_SQL,
     ),
+    Migration(
+        version=2,
+        description="Add action_feedbacks request_fingerprint and target_equipment_id backfill",
+        sql=V2_ACTION_FEEDBACK_METADATA_SQL,
+    ),
 )
 
 LATEST_SCHEMA_VERSION: int = MIGRATIONS[-1].version
+
+
+def apply_post_restore_data_backfills(conn: sqlite3.Connection, *, from_version: int) -> None:
+    """Apply forward data backfills when restoring a backup older than LATEST_SCHEMA_VERSION."""
+    if from_version < 2:
+        for stmt in _split_sql_statements(V2_ACTION_FEEDBACK_BACKFILL_SQL):
+            conn.execute(stmt)
 
 
 def _read_current_version(conn: sqlite3.Connection) -> int:

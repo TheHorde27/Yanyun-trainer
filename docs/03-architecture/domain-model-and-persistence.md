@@ -155,9 +155,13 @@ erDiagram
 
 ### 4.4 单一幂等反馈事务、延迟反馈顺序/归属、角色隔离与幂等冲突
 - **普通编辑与消费反馈边界**：普通 `save_equipment` 严禁将装备直接变更为 `CONSUMED_AS_MATERIAL` 或 `DISMANTLED`（禁止绕过受保护装备确认、配装引用摘除与审计）；任何影响报价或转律预览的装备状态变更（词条、调律数、等阶、承音、品质、部位、转律历史/冷却、重置/变音计数或已解锁套装变化）必须自动生成新 `revision_id` 并使旧修订绑定的报价与预览快照失效。
-- **幂等键重试与冲突语义**：每条反馈计算包含所属角色与全部实质操作字段的规范指纹 `request_fingerprint`：
+- **幂等键重试、冲突与 v1 历史兼容语义**：每条新反馈计算包含所属角色与全部实质操作字段的规范指纹 `request_fingerprint`：
   - **相同角色 + 相同实质操作重试**：返回原所属角色的缓存回执（`replayed=True`），库存、轮次支出、修订与审计均不重复写入；
-  - **不同角色或不同实质操作复用同一 `idempotency_key`**：强制抛出 `IdempotencyConflictError`，严禁返回无关回执或静默吞掉反馈。
+  - **不同角色或不同实质操作复用同一 `idempotency_key`**：强制抛出 `IdempotencyConflictError`，严禁返回无关回执或静默吞掉反馈；
+  - **历史 v1 迁移/恢复记录兼容（`request_fingerprint == ''`）**：仍优先强制校验 `character_id`（跨角色报 `IDEMPOTENCY_KEY_CONFLICT_OTHER_CHARACTER`），并核对所有保留字段（`action_type`、`attribution_mode`、`target_session_id`、`plan_id`、`updated_equipment_id`、`consumed_equipment_ids` 及关联 `ACTION_FEEDBACK_RECORDED` 审计中的 `resource_spends`）；若任一可校验字段冲突则报 `IDEMPOTENCY_KEY_CONFLICT_LEGACY_MISMATCH` 且零扣减，若全部可校验字段一致则返回原缓存回执（`replayed=True`），确保旧幂等键绝不造成重复扣减。
+- **按真实 UTC 时刻判定先后**：所有反馈 `occurred_at`（及会话 `created_at` 比较）均必须为带显式时区偏移（如 `Z`、`+00:00`、`+08:00`）的合法 ISO-8601 时间戳；非法格式或无时区输入一律拒绝（`InvalidTimestampError`），比较前统一归一到 UTC 瞬时时刻（禁止按字符串字典序比较）：
+  - 装备反馈先后：若 `occurred_at_utc < latest_occurred_at_utc`，判定延迟覆盖冲突（`DELAYED_EQUIPMENT_MUTATION_CONFLICT`）；若不同请求对同一装备落在完全相同的 UTC 时刻（`occurred_at_utc == latest_occurred_at_utc`），因无法判定因果先后而报 `AMBIGUOUS_FEEDBACK_ORDER_CONFLICT` 并全事务回滚；相同请求的幂等重试先命中幂等缓存直接返回原回执。
+  - 培养轮次归属：自动归属比较 `occurred_at_utc < session.created_at_utc` 同样按 UTC 实际时刻判定，防止跨时区偏移误把早于当前轮次开启的操作归入当前轮。
 - 所有实际操作反馈强制携带 `idempotency_key`（SQLite `UNIQUE` 约束）与明确归属字段 `target_session_id`（Sprint 1.2 实施），并在**单一 `BEGIN IMMEDIATE` WAL 事务**内原子执行：
   1. 幂等查重与冲突校验：按上述重试/冲突语义处理；
   2. **延迟反馈轮次归属与装备顺序冲突校验**：实际支出按该操作实际发生时所属的 `target_session_id` 入账，而非一律记入当前最新 `ACTIVE` 轮次——例如在 A 轮完成调律、开启 B 轮后才补录该笔反馈时，仓库库存只扣减一次，支出记入 A 轮（更新 A 轮累计实耗与审计记录），**B 轮初始/已耗/剩余额度完全不变**；若系统无法自动确定操作归属轮次，**必须暂停提交并由玩家显式指定归属轮次**（A 轮 / B 轮 / 轮次外历史补录）。若同一装备**已录入更新的确认反馈**，后续补录的旧反馈**严禁覆盖当前已确认的新词条**（或携带过期 `expected_equipment_revision_id` / 回退调律进度）：可证明归属与顺序且不覆写现态的历史仅记账补录按规格入账，发生状态冲突时抛出 `EquipmentStateConflictError` 并全事务回滚，确保库存、装备与预算零部分更新；
@@ -179,4 +183,7 @@ erDiagram
   - `loadouts` 与 `loadout_slots`（含 `selected_set_id`、`UNIQUE(loadout_id, slot_key)` 与 `UNIQUE(loadout_id, equipment_id)` 双唯一约束）；
   - `base_stat_snapshots`、`resource_balances`、`cultivation_sessions`（部分唯一索引保证每角色同时至多 1 个 `ACTIVE` 会话）、`session_budget_caps`；
   - `action_cost_quotes`（保留 `equipment_id` 与 `applicable_equipment_revision_id` 绑定列）、`decision_plans`（随 `state_version` 递增自动标 `STALE`）、`action_feedbacks`（`idempotency_key UNIQUE` + `request_fingerprint` + `target_equipment_id` + `target_session_id` + 缓存回执 `receipt_json`）、`audit_events`。
-- **迁移前快照与备份完整性恢复**：对已有旧版数据库执行 schema 升级前自动通过 `sqlite3.Connection.backup()` 生成 `backups/pre_migration_v{from}_to_v{to}_{ts}.db` 热快照；逻辑 JSON 导出必须在**同一读事务快照**内读取 `schema_version` 与全部 15 张表；恢复前按 `backup_format_version` 与 `schema_version` 严格校验必需表清单、禁止未知表/未知列/缺必填列/缺表（含 `tables: {}`）及内存试恢复验外键与约束，校验任一失败立即报错且现有档案保持完整；通过校验并确认 `acknowledge_local_only=true` 后方才生成 `pre_restore_*.db` 并原子恢复，返回“仅还原本地软件记录，无法撤销游戏内已发生操作”的显式提示。
+- **版本化向前迁移、迁移前快照与旧版备份恢复**：
+  - 严格禁止就地修改已发布的旧版建表脚本：`schema v1` 永久保持与 `1dde046` 一致的原始结构；新增字段（如 `action_feedbacks.request_fingerprint`、`target_equipment_id` 及从 `receipt_json` 回填历史 `target_equipment_id`）必须以独立 `schema v2` 向前迁移执行；
+  - 对已有旧版数据库执行 schema 升级前自动通过 `sqlite3.Connection.backup()` 生成 `backups/pre_migration_v{from}_to_v{to}_{ts}.db` 热快照；升级完成后再次启动幂等无操作且不重复生成快照；
+  - 逻辑 JSON 导出必须在**同一读事务快照**内读取 `schema_version` 与全部 15 张表；恢复前按 `backup_format_version` 与 `schema_version`（支持旧版 `v1` 与当前 `v2`）严格校验必需表清单、禁止未知表/未知列/缺必填列/缺表（含 `tables: {}`），并在 `:memory:` SQLite 中按对应版本建表试恢复、演练向前迁移至最新版并验外键与约束；校验任一失败立即报错且现有档案保持完整；通过校验并确认 `acknowledge_local_only=true` 后方才生成 `pre_restore_*.db`、原子恢复并执行旧版数据回填，返回“仅还原本地软件记录，无法撤销游戏内已发生操作”的显式提示。

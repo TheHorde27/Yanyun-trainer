@@ -136,3 +136,7 @@ class EquipmentStateConflictError(DomainError):
 
 class IdempotencyConflictError(DomainError):
     """Raised when an idempotency_key is reused by another character or different operation."""
+
+
+class InvalidTimestampError(DomainError):
+    """Raised when a timestamp is malformed or lacks an explicit timezone offset."""

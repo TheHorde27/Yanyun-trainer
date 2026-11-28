@@ -30,12 +30,18 @@ from yanyun_optimizer.domain.errors import (
     InsufficientResourceStockError,
     InvalidEquipmentLifecycleError,
     InvalidSetSelectionError,
+    InvalidTimestampError,
     ProtectedAssetConsumptionError,
     QuoteBindingError,
     SessionAlreadyActiveError,
     SessionAttributionRequiredError,
 )
-from yanyun_optimizer.domain.ids import new_uuid7, utc_now_iso
+from yanyun_optimizer.domain.ids import (
+    format_utc_timestamp,
+    new_uuid7,
+    parse_utc_timestamp,
+    utc_now_iso,
+)
 from yanyun_optimizer.domain.models import (
     ActionCostQuote,
     ActionFeedbackReceipt,
@@ -104,6 +110,7 @@ __all__ = [
     "InsufficientResourceStockError",
     "InvalidEquipmentLifecycleError",
     "InvalidSetSelectionError",
+    "InvalidTimestampError",
     "LifecycleStatus",
     "Loadout",
     "LoadoutSlot",
@@ -134,8 +141,10 @@ __all__ = [
     "equipment_state_affects_quote_or_preview",
     "evaluate_material_eligibility",
     "evaluate_quote_applicability",
+    "format_utc_timestamp",
     "is_eligible_material_candidate",
     "new_uuid7",
+    "parse_utc_timestamp",
     "utc_now_iso",
     "validate_loadout_slots",
     "validate_quote_binding_invariants",

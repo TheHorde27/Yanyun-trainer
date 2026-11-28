@@ -6,6 +6,7 @@ import json
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -42,7 +43,12 @@ from yanyun_optimizer.domain.errors import (
     SessionAlreadyActiveError,
     SessionAttributionRequiredError,
 )
-from yanyun_optimizer.domain.ids import new_uuid7, utc_now_iso
+from yanyun_optimizer.domain.ids import (
+    format_utc_timestamp,
+    new_uuid7,
+    parse_utc_timestamp,
+    utc_now_iso,
+)
 from yanyun_optimizer.domain.models import (
     ActionCostQuote,
     ActionFeedbackReceipt,
@@ -1717,7 +1723,10 @@ class SqliteCharacterRepository:
     # ------------------------------------------------------------------
 
     def _resolve_feedback_session(
-        self, conn: sqlite3.Connection, request: ActionFeedbackRequest
+        self,
+        conn: sqlite3.Connection,
+        request: ActionFeedbackRequest,
+        occurred_dt_utc: datetime,
     ) -> str | None:
         if request.attribution_mode == SessionAttributionMode.OUT_OF_SESSION_BACKFILL:
             return None
@@ -1779,7 +1788,11 @@ class SqliteCharacterRepository:
             )
 
         only_session = active_rows[0]
-        if request.occurred_at < str(only_session["created_at"]):
+        session_created_utc = parse_utc_timestamp(
+            str(only_session["created_at"]),
+            field_name="cultivation_sessions.created_at",
+        )
+        if occurred_dt_utc < session_created_utc:
             raise SessionAttributionRequiredError(
                 message=(
                     "Feedback occurred_at predates the active cultivation session; "
@@ -1789,6 +1802,66 @@ class SqliteCharacterRepository:
                 active_session_id=active_id,
             )
         return str(only_session["session_id"])
+
+    def _check_legacy_idempotency_compatibility(
+        self,
+        conn: sqlite3.Connection,
+        existing_fb: sqlite3.Row,
+        request: ActionFeedbackRequest,
+    ) -> ActionFeedbackReceipt:
+        """Handle migrated/restored v1 feedbacks lacking request_fingerprint without double-spend.
+
+        Enforces exact match across all preserved legacy metadata (action_type, attribution_mode,
+        target_session_id, plan_id, updated_equipment_id, consumed_equipment_ids, and linked audit
+        resource_spends). Compatible retries replay the original receipt; mismatches raise error.
+        """
+        cached_receipt = _receipt_from_json(str(existing_fb["receipt_json"]), replayed=True)
+        req_target_eq_id = (
+            request.target_equipment_mutation.equipment_id
+            if request.target_equipment_mutation is not None
+            else None
+        )
+        req_consumed_ids = tuple(c.equipment_id for c in request.consumed_equipments)
+
+        session_ok = True
+        if request.attribution_mode == SessionAttributionMode.OUT_OF_SESSION_BACKFILL:
+            session_ok = existing_fb["target_session_id"] is None
+        elif request.target_session_id is not None:
+            session_ok = existing_fb["target_session_id"] == request.target_session_id
+
+        spends_ok = True
+        audit_rows = conn.execute(
+            "SELECT payload_json FROM audit_events "
+            "WHERE character_id = ? AND event_type = 'ACTION_FEEDBACK_RECORDED';",
+            (request.character_id,),
+        ).fetchall()
+        for a_row in audit_rows:
+            payload = json.loads(str(a_row["payload_json"]))
+            if payload.get("feedback_id") == cached_receipt.feedback_id:
+                if "resource_spends" in payload:
+                    spends_ok = payload["resource_spends"] == [
+                        asdict(s) for s in request.resource_spends
+                    ]
+                break
+
+        compatible = (
+            str(existing_fb["action_type"]) == request.action_type.value
+            and str(existing_fb["attribution_mode"]) == request.attribution_mode.value
+            and existing_fb["plan_id"] == request.plan_id
+            and session_ok
+            and req_target_eq_id == cached_receipt.updated_equipment_id
+            and req_consumed_ids == cached_receipt.consumed_equipment_ids
+            and spends_ok
+        )
+        if not compatible:
+            raise IdempotencyConflictError(
+                code="IDEMPOTENCY_KEY_CONFLICT_LEGACY_MISMATCH",
+                message=(
+                    f"Legacy v1 idempotency_key '{request.idempotency_key}' was already recorded "
+                    "for a different operation; refusing to reuse key or deduct again."
+                ),
+            )
+        return cached_receipt
 
     def _apply_equipment_mutation(
         self, equipment: Equipment, mutation: EquipmentMutation, now_iso: str
@@ -1913,15 +1986,18 @@ class SqliteCharacterRepository:
                 code="MISSING_IDEMPOTENCY_KEY",
                 message="idempotency_key must be a non-empty string.",
             )
+        occurred_dt_utc = parse_utc_timestamp(request.occurred_at, field_name="occurred_at")
+        occurred_at_utc_iso = format_utc_timestamp(occurred_dt_utc)
 
         conn = self._connect()
         now_iso = utc_now_iso()
         request_fingerprint = compute_feedback_fingerprint(request)
         try:
             with immediate_transaction(conn):
-                # 1. Idempotency check with strict character & operation conflict detection
+                # 1. Idempotency check with strict character, fingerprint & legacy v1 semantics
                 existing_fb = conn.execute(
-                    "SELECT character_id, request_fingerprint, receipt_json "
+                    "SELECT character_id, request_fingerprint, action_type, attribution_mode, "
+                    "target_session_id, plan_id, receipt_json "
                     "FROM action_feedbacks WHERE idempotency_key = ?;",
                     (request.idempotency_key,),
                 ).fetchone()
@@ -1934,7 +2010,12 @@ class SqliteCharacterRepository:
                                 "by a different character."
                             ),
                         )
-                    if str(existing_fb["request_fingerprint"]) != request_fingerprint:
+                    stored_fp = str(existing_fb["request_fingerprint"])
+                    if stored_fp == "":
+                        return self._check_legacy_idempotency_compatibility(
+                            conn, existing_fb, request
+                        )
+                    if stored_fp != request_fingerprint:
                         raise IdempotencyConflictError(
                             code="IDEMPOTENCY_KEY_CONFLICT_DIFFERENT_OPERATION",
                             message=(
@@ -1950,8 +2031,10 @@ class SqliteCharacterRepository:
                         message=f"Character '{request.character_id}' does not exist.",
                     )
 
-                # 2. Resolve session attribution (AC-051)
-                resolved_session_id = self._resolve_feedback_session(conn, request)
+                # 2. Resolve session attribution using UTC-normalized timestamps (AC-051)
+                resolved_session_id = self._resolve_feedback_session(
+                    conn, request, occurred_dt_utc
+                )
 
                 # 3. Apply target equipment mutation with delayed/stale conflict guards
                 updated_eq_id: str | None = None
@@ -1996,25 +2079,38 @@ class SqliteCharacterRepository:
                                 f"'{target_eq.revision_id}'."
                             ),
                         )
-                    latest_fb_row = conn.execute(
-                        "SELECT MAX(occurred_at) AS latest_at FROM action_feedbacks "
+                    prior_fb_rows = conn.execute(
+                        "SELECT occurred_at FROM action_feedbacks "
                         "WHERE character_id = ? AND target_equipment_id = ?;",
                         (request.character_id, target_eq.equipment_id),
-                    ).fetchone()
-                    if (
-                        latest_fb_row is not None
-                        and latest_fb_row["latest_at"] is not None
-                        and request.occurred_at < str(latest_fb_row["latest_at"])
-                    ):
-                        raise EquipmentStateConflictError(
-                            code="DELAYED_EQUIPMENT_MUTATION_CONFLICT",
-                            message=(
-                                f"Equipment '{target_eq.equipment_id}' already has a newer "
-                                f"confirmed feedback at '{latest_fb_row['latest_at']}'; "
-                                f"older delayed feedback at '{request.occurred_at}' cannot "
-                                "overwrite newer confirmed affixes."
-                            ),
+                    ).fetchall()
+                    if prior_fb_rows:
+                        latest_dt_utc = max(
+                            parse_utc_timestamp(
+                                str(r["occurred_at"]),
+                                field_name="action_feedbacks.occurred_at",
+                            )
+                            for r in prior_fb_rows
                         )
+                        if occurred_dt_utc < latest_dt_utc:
+                            raise EquipmentStateConflictError(
+                                code="DELAYED_EQUIPMENT_MUTATION_CONFLICT",
+                                message=(
+                                    f"Equipment '{target_eq.equipment_id}' already has a newer "
+                                    f"confirmed feedback at '{format_utc_timestamp(latest_dt_utc)}"
+                                    f"'; older delayed feedback at '{occurred_at_utc_iso}' cannot "
+                                    "overwrite newer confirmed affixes."
+                                ),
+                            )
+                        if occurred_dt_utc == latest_dt_utc:
+                            raise EquipmentStateConflictError(
+                                code="AMBIGUOUS_FEEDBACK_ORDER_CONFLICT",
+                                message=(
+                                    f"Equipment '{target_eq.equipment_id}' already has a confirmed "
+                                    f"feedback at the exact same UTC instant "
+                                    f"'{occurred_at_utc_iso}'; causal order cannot be determined."
+                                ),
+                            )
                     if (
                         mut.tuned_count is not None
                         and mut.tuned_count < target_eq.tuned_count
@@ -2261,7 +2357,7 @@ class SqliteCharacterRepository:
                         updated_eq_id,
                         request.plan_id,
                         request.notes,
-                        request.occurred_at,
+                        occurred_at_utc_iso,
                         _receipt_to_json(receipt),
                         now_iso,
                     ),
