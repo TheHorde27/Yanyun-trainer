@@ -33,3 +33,14 @@ def immediate_transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connecti
     else:
         if conn.in_transaction:
             conn.execute("COMMIT;")
+
+
+@contextmanager
+def read_snapshot_transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """Run a read-only SQLite transaction so all SELECTs read from one consistent snapshot."""
+    conn.execute("BEGIN DEFERRED;")
+    try:
+        yield conn
+    finally:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK;")

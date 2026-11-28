@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -14,11 +15,14 @@ from yanyun_optimizer.domain import (
     Character,
     ConsumedEquipmentRecord,
     CostQuoteSource,
+    CrossCharacterOwnershipError,
     DecisionPlanRecord,
     Equipment,
     EquipmentAffix,
     EquipmentMutation,
+    EquipmentStateConflictError,
     FeedbackActionType,
+    IdempotencyConflictError,
     InsufficientResourceStockError,
     InvalidEquipmentLifecycleError,
     LifecycleStatus,
@@ -518,3 +522,296 @@ def test_atomic_feedback_rolls_back_all_writes_on_mid_transaction_failure(
     assert plans_after[plan.plan_id].status == PlanStatus.ACTIVE
     assert len(repo.list_audit_events(char_id)) == audit_count_before
     assert len(repo.list_equipment_revisions(ring.equipment_id)) == rev_count_before
+
+
+def test_delayed_feedback_cannot_overwrite_newer_confirmed_affixes_and_rolls_back(
+    tmp_path: Path,
+) -> None:
+    """Finding 4: Newer result already logged; delayed older mutation conflicts and rolls back."""
+    _db_path, repo, char_id, ring = _setup_character_and_ring(tmp_path)
+    repo.set_resource_balance(
+        ResourceBalance(char_id, "lvzhun_stone", "115", quantity=10, safety_floor=0)
+    )
+    session_a = repo.open_session(
+        character_id=char_id,
+        initial_caps=[("lvzhun_stone", "115", 2)],
+        goal_summary="A 轮",
+    )
+    repo.close_session(session_a.session_id, reason="CLOSE_A")
+    session_b = repo.open_session(
+        character_id=char_id,
+        initial_caps=[("lvzhun_stone", "115", 3)],
+        goal_summary="B 轮",
+    )
+
+    # 1) Log NEWER Round B result first (T2) -> ring now has 2 tuned affixes & rev_new
+    newer_affixes = (
+        EquipmentAffix(AffixPositionKind.INITIAL, 0, "min_phys_atk", 50.0),
+        EquipmentAffix(AffixPositionKind.TUNED, 1, "crit_rate", 13.0, unit="percent"),
+        EquipmentAffix(AffixPositionKind.TUNED, 2, "max_phys_atk", 135.0),
+    )
+    rec_new = repo.submit_action_feedback(
+        ActionFeedbackRequest(
+            idempotency_key="K_NEWER_B",
+            character_id=char_id,
+            action_type=FeedbackActionType.TUNE_NEXT_SLOT,
+            target_session_id=session_b.session_id,
+            target_equipment_mutation=EquipmentMutation(
+                equipment_id=ring.equipment_id,
+                expected_equipment_revision_id=ring.revision_id,
+                new_affixes=newer_affixes,
+                tuned_count=2,
+            ),
+            resource_spends=(ResourceSpendItem("lvzhun_stone", "115", 1),),
+            occurred_at="2026-11-28T12:00:00+00:00",
+        )
+    )
+    ring_after_b = repo.get_equipment(ring.equipment_id)
+    char_after_b = repo.get_character(char_id)
+    assert ring_after_b is not None and char_after_b is not None
+    assert ring_after_b.revision_id == rec_new.new_equipment_revision_id
+
+    # 2) Attempt delayed Round A feedback (T1 < T2) trying to overwrite ring with older affixes
+    with pytest.raises(EquipmentStateConflictError) as exc_older:
+        repo.submit_action_feedback(
+            ActionFeedbackRequest(
+                idempotency_key="K_OLDER_A_MUTATE",
+                character_id=char_id,
+                action_type=FeedbackActionType.TUNE_NEXT_SLOT,
+                target_session_id=session_a.session_id,
+                target_equipment_mutation=EquipmentMutation(
+                    equipment_id=ring.equipment_id,
+                    new_affixes=(
+                        EquipmentAffix(AffixPositionKind.INITIAL, 0, "min_phys_atk", 50.0),
+                        EquipmentAffix(AffixPositionKind.TUNED, 1, "outer_def", 120.0),
+                    ),
+                    tuned_count=1,
+                ),
+                resource_spends=(ResourceSpendItem("lvzhun_stone", "115", 2),),
+                occurred_at="2026-11-28T10:00:00+00:00",
+            )
+        )
+    assert exc_older.value.code == "DELAYED_EQUIPMENT_MUTATION_CONFLICT"
+
+    # 3) Explicit stale expected_equipment_revision_id also fails with full rollback
+    with pytest.raises(EquipmentStateConflictError) as exc_stale:
+        repo.submit_action_feedback(
+            ActionFeedbackRequest(
+                idempotency_key="K_STALE_REV",
+                character_id=char_id,
+                action_type=FeedbackActionType.TUNE_NEXT_SLOT,
+                target_session_id=session_b.session_id,
+                target_equipment_mutation=EquipmentMutation(
+                    equipment_id=ring.equipment_id,
+                    expected_equipment_revision_id=ring.revision_id,
+                    tuned_count=3,
+                ),
+                resource_spends=(ResourceSpendItem("lvzhun_stone", "115", 1),),
+                occurred_at="2026-11-28T13:00:00+00:00",
+            )
+        )
+    assert exc_stale.value.code == "STALE_EQUIPMENT_REVISION"
+
+    # Verify ZERO partial updates after both conflicts
+    ring_still = repo.get_equipment(ring.equipment_id)
+    bal_still = repo.get_resource_balance(char_id, "lvzhun_stone", "115")
+    sess_a_still = repo.get_session(session_a.session_id)
+    sess_b_still = repo.get_session(session_b.session_id)
+    char_still = repo.get_character(char_id)
+    assert ring_still is not None and ring_still.affixes == newer_affixes
+    assert ring_still.revision_id == ring_after_b.revision_id
+    assert bal_still is not None and bal_still.quantity == 9
+    assert sess_a_still is not None and sess_b_still is not None
+    cap_a0 = sess_a_still.get_cap("lvzhun_stone", "115")
+    cap_b0 = sess_b_still.get_cap("lvzhun_stone", "115")
+    assert cap_a0 is not None and cap_a0.spent_in_session == 0
+    assert cap_b0 is not None and cap_b0.spent_in_session == 1
+    assert char_still is not None and char_still.state_version == char_after_b.state_version
+
+    # 4) Provable historical spend-only backfill for Round A (T1 < T2, no state overwrite) succeeds
+    rec_a_backfill = repo.submit_action_feedback(
+        ActionFeedbackRequest(
+            idempotency_key="K_OLDER_A_SPEND_ONLY",
+            character_id=char_id,
+            action_type=FeedbackActionType.TUNE_NEXT_SLOT,
+            target_session_id=session_a.session_id,
+            target_equipment_mutation=None,
+            resource_spends=(ResourceSpendItem("lvzhun_stone", "115", 2),),
+            notes=f"Backfill Round A spend for {ring.equipment_id}; current affixes already final.",
+            occurred_at="2026-11-28T10:00:00+00:00",
+        )
+    )
+    assert rec_a_backfill.recorded_session_id == session_a.session_id
+    ring_final = repo.get_equipment(ring.equipment_id)
+    bal_final = repo.get_resource_balance(char_id, "lvzhun_stone", "115")
+    sess_a_final = repo.get_session(session_a.session_id)
+    sess_b_final = repo.get_session(session_b.session_id)
+    assert ring_final is not None and ring_final.affixes == newer_affixes
+    assert bal_final is not None and bal_final.quantity == 7
+    assert sess_a_final is not None and sess_b_final is not None
+    cap_a_f = sess_a_final.get_cap("lvzhun_stone", "115")
+    cap_b_f = sess_b_final.get_cap("lvzhun_stone", "115")
+    assert cap_a_f is not None and cap_a_f.spent_in_session == 2 and cap_a_f.remaining_budget == 0
+    assert cap_b_f is not None and cap_b_f.spent_in_session == 1 and cap_b_f.remaining_budget == 2
+
+
+def test_cross_character_loadout_and_equipment_isolation_enforced(tmp_path: Path) -> None:
+    """Finding 5a: Character B cannot overwrite Character A's entities or reference A's gear."""
+    repo = SqliteCharacterRepository(tmp_path / "isolation.db")
+    char_a = new_uuid7()
+    char_b = new_uuid7()
+    repo.save_character(Character(character_id=char_a, name="角色A"))
+    repo.save_character(Character(character_id=char_b, name="角色B"))
+
+    eq_a = repo.save_equipment(
+        Equipment(
+            equipment_id=new_uuid7(),
+            character_id=char_a,
+            slot_type=SlotType.RING,
+            rarity=Rarity.GOLD,
+            name="A的金环",
+            current_tier=115,
+            initial_set_id="feisun",
+            unlocked_set_ids=("feisun",),
+        )
+    )
+    eq_b = repo.save_equipment(
+        Equipment(
+            equipment_id=new_uuid7(),
+            character_id=char_b,
+            slot_type=SlotType.RING,
+            rarity=Rarity.GOLD,
+            name="B的金环",
+            current_tier=115,
+            initial_set_id="feisun",
+            unlocked_set_ids=("feisun",),
+        )
+    )
+    repo.save_loadout(
+        Loadout(
+            loadout_id="L_SHARED_ID",
+            character_id=char_a,
+            name="A的配装",
+            path_id="lieshi_jun",
+            martial_art_main_id="zhanxue_hengdao",
+            martial_art_sub_id="shifang_modao",
+            slots=(LoadoutSlot("L_SHARED_ID", LoadoutSlotKey.RING, eq_a.equipment_id, "feisun"),),
+        )
+    )
+
+    # 1) Character B attempting to overwrite Character A's loadout ID -> blocked
+    with pytest.raises(CrossCharacterOwnershipError) as exc_ld:
+        repo.save_loadout(
+            Loadout(
+                loadout_id="L_SHARED_ID",
+                character_id=char_b,
+                name="B恶意覆盖",
+                path_id="mingjin_ying",
+                martial_art_main_id="jiju_nine_sword",
+                martial_art_sub_id="jiuqu_spear",
+                slots=(
+                    LoadoutSlot("L_SHARED_ID", LoadoutSlotKey.RING, eq_b.equipment_id, "feisun"),
+                ),
+            )
+        )
+    assert exc_ld.value.code == "CROSS_CHARACTER_LOADOUT_CONFLICT"
+    l_a = repo.get_loadout("L_SHARED_ID")
+    assert l_a is not None and l_a.character_id == char_a and l_a.name == "A的配装"
+    assert l_a.slots[0].equipment_id == eq_a.equipment_id
+
+    # 2) Character B referencing Character A's equipment in B's loadout -> blocked
+    with pytest.raises(CrossCharacterOwnershipError) as exc_ref:
+        repo.save_loadout(
+            Loadout(
+                loadout_id="L_B_OWN",
+                character_id=char_b,
+                name="B越权引用",
+                path_id="mingjin_ying",
+                martial_art_main_id="jiju_nine_sword",
+                martial_art_sub_id="jiuqu_spear",
+                slots=(LoadoutSlot("L_B_OWN", LoadoutSlotKey.RING, eq_a.equipment_id, "feisun"),),
+            )
+        )
+    assert exc_ref.value.code == "CROSS_CHARACTER_EQUIPMENT_REFERENCE"
+
+    # 3) Character B overwriting Character A's equipment_id -> blocked
+    with pytest.raises(CrossCharacterOwnershipError) as exc_eq:
+        repo.save_equipment(replace(eq_a, character_id=char_b, name="窃取环"))
+    assert exc_eq.value.code == "CROSS_CHARACTER_EQUIPMENT_CONFLICT"
+
+    # 4) Character B referencing Character A's loadout in a decision plan -> blocked
+    with pytest.raises(CrossCharacterOwnershipError) as exc_plan_ref:
+        repo.save_decision_plan(
+            DecisionPlanRecord("P_B_BAD", char_b, None, "L_SHARED_ID", 1, summary="越权计划")
+        )
+    assert exc_plan_ref.value.code == "CROSS_CHARACTER_LOADOUT_REFERENCE"
+
+
+def test_idempotency_retry_vs_other_character_and_different_operation_conflict(
+    tmp_path: Path,
+) -> None:
+    """Finding 5b: Same op retry returns receipt; other character or different op raises error."""
+    repo = SqliteCharacterRepository(tmp_path / "idem_conflict.db")
+    char_a = new_uuid7()
+    char_b = new_uuid7()
+    repo.save_character(Character(character_id=char_a, name="角色A"))
+    repo.save_character(Character(character_id=char_b, name="角色B"))
+
+    repo.set_resource_balance(ResourceBalance(char_a, "lvzhun_stone", "115", quantity=10))
+    repo.set_resource_balance(ResourceBalance(char_b, "lvzhun_stone", "115", quantity=10))
+    sess_a = repo.open_session(character_id=char_a, initial_caps=[("lvzhun_stone", "115", 5)])
+    sess_b = repo.open_session(character_id=char_b, initial_caps=[("lvzhun_stone", "115", 5)])
+
+    req_a = ActionFeedbackRequest(
+        idempotency_key="K_UNIQUE_1",
+        character_id=char_a,
+        action_type=FeedbackActionType.TUNE_NEXT_SLOT,
+        target_session_id=sess_a.session_id,
+        resource_spends=(ResourceSpendItem("lvzhun_stone", "115", 1),),
+    )
+    first = repo.submit_action_feedback(req_a)
+    assert first.replayed is False
+
+    # 1) Exact same character + same substantial operation retry -> returns original receipt once
+    retry = repo.submit_action_feedback(
+        ActionFeedbackRequest(
+            idempotency_key="K_UNIQUE_1",
+            character_id=char_a,
+            action_type=FeedbackActionType.TUNE_NEXT_SLOT,
+            target_session_id=sess_a.session_id,
+            resource_spends=(ResourceSpendItem("lvzhun_stone", "115", 1),),
+        )
+    )
+    assert retry.replayed is True
+    assert retry.feedback_id == first.feedback_id
+    assert retry.character_id == char_a
+
+    # 2) Different character reusing same idempotency_key -> conflict, never returns A's receipt
+    with pytest.raises(IdempotencyConflictError) as exc_other_char:
+        repo.submit_action_feedback(
+            ActionFeedbackRequest(
+                idempotency_key="K_UNIQUE_1",
+                character_id=char_b,
+                action_type=FeedbackActionType.TUNE_NEXT_SLOT,
+                target_session_id=sess_b.session_id,
+                resource_spends=(ResourceSpendItem("lvzhun_stone", "115", 1),),
+            )
+        )
+    assert exc_other_char.value.code == "IDEMPOTENCY_KEY_CONFLICT_OTHER_CHARACTER"
+    bal_b = repo.get_resource_balance(char_b, "lvzhun_stone", "115")
+    assert bal_b is not None and bal_b.quantity == 10
+
+    # 3) Same character reusing key for different substantial op (spend 2 instead of 1) -> conflict
+    with pytest.raises(IdempotencyConflictError) as exc_diff_op:
+        repo.submit_action_feedback(
+            ActionFeedbackRequest(
+                idempotency_key="K_UNIQUE_1",
+                character_id=char_a,
+                action_type=FeedbackActionType.TUNE_NEXT_SLOT,
+                target_session_id=sess_a.session_id,
+                resource_spends=(ResourceSpendItem("lvzhun_stone", "115", 2),),
+            )
+        )
+    assert exc_diff_op.value.code == "IDEMPOTENCY_KEY_CONFLICT_DIFFERENT_OPERATION"
+    bal_a = repo.get_resource_balance(char_a, "lvzhun_stone", "115")
+    assert bal_a is not None and bal_a.quantity == 9

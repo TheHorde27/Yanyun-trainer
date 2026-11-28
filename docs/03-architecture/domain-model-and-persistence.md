@@ -39,7 +39,8 @@ erDiagram
 ### 2.1 角色档案（`Character`）
 - `character_id` (UUIDv7)、`server` (`CN`)、`game_version`（如 `2.9.5B`）、`rule_tier`（如 `115`）、`season_phase`。
 - `active_loadout_id`：指向当前游戏内**实际生效穿戴**的唯一激活配装方案。
-- `state_version`（单调递增整型）：任何装备、配装、选用套装、底子快照、资源余额或目标变更均自增 +1，用于立即判定旧 `DecisionPlan` 过期（`STALE`）。
+- `state_version`（单调递增整型）：任何装备、配装、选用套装、底子快照、资源余额、目标或影响规划的角色属性（`server`/`game_version`/`rule_tier`/`season_phase`）变更均自增 +1，用于立即判定旧 `DecisionPlan` 过期（`STALE`）。
+- **仓储所有权约束**：`state_version` 与 `active_loadout_id` 由仓储统一托管，普通角色编辑（`save_character`）严禁用调用方持有的旧对象覆盖上述两字段；仅修改展示名称不递增版本，修改影响规划字段须递增 `state_version` 并失效旧计划。
 
 ### 2.2 装备唯一实体（`Equipment`）—— 原始等阶、已解锁套装与转律溯源
 每件真实装备在库中**有且仅有一条物理主记录**，多套配装通过 `equipment_id` 引用而不复制。
@@ -83,6 +84,7 @@ erDiagram
     2. **同一件装备被多套配装引用时的存储与计算规则**：装备物理实体与 `unlocked_set_ids` 仅存一份于 `equipments`；配装 A 在其 `loadout_slots` 记录 `(loadout_A, ring, equip_1, "feisun")`，配装 B 在其 `loadout_slots` 记录 `(loadout_B, ring, equip_1, "hantian")`；计算配装 A 时读取 `equip_1` 全部词条 + 套装计入 `feisun`，计算配装 B 时读取 `equip_1` 全部词条 + 套装计入 `hantian`，互不覆盖且零切换成本！
     3. 同一 `loadout_id` 内，同一 `equipment_id` 最多出现 1 次（数据库联合唯一约束 `UNIQUE(loadout_id, equipment_id)`，彻底防止双枪等场景同一武器重复占位）。
     4. 仅 `character.active_loadout_id` 对应的 `loadout_slots` 计入角色当前实际生效面板。
+    5. **角色归属隔离**：任一配装 `loadout_id` 与装备 `equipment_id` 均严格归属其创建角色；禁止以角色 B 身份覆盖角色 A 已有的配装或装备 ID，且配装槽位仅允许引用归属同一角色的装备。
 
 ---
 
@@ -151,10 +153,14 @@ erDiagram
    - **跨反馈/刷新/重启持久化与结束条件**：反馈重算、页面刷新、应用重启以及重新生成规划（`POST /plan`）**必须继续读取当前 `ACTIVE` 会话的 `remaining_budget`**，**单纯重规划绝不恢复 `initial_budget`**！仅当玩家显式执行「调整本轮预算」（记录审计事件，保留 `spent_in_session` 并重算剩余额度）或「结束当前轮并开启新一轮会话」（原会话置 `CLOSED` 留档，新会话以新 `initial_budget` 与 `spent_in_session = 0` 启动）时，额度才发生变化。
    - 明确区分 `chuanlv_stone`（传律石，用于承音传律与调律重置）与 `transmute_stone`（转律石，用于首次转律与转律修正）。
 
-### 4.4 单一幂等反馈事务、延迟反馈归属与偏离/超额记账
+### 4.4 单一幂等反馈事务、延迟反馈顺序/归属、角色隔离与幂等冲突
+- **普通编辑与消费反馈边界**：普通 `save_equipment` 严禁将装备直接变更为 `CONSUMED_AS_MATERIAL` 或 `DISMANTLED`（禁止绕过受保护装备确认、配装引用摘除与审计）；任何影响报价或转律预览的装备状态变更（词条、调律数、等阶、承音、品质、部位、转律历史/冷却、重置/变音计数或已解锁套装变化）必须自动生成新 `revision_id` 并使旧修订绑定的报价与预览快照失效。
+- **幂等键重试与冲突语义**：每条反馈计算包含所属角色与全部实质操作字段的规范指纹 `request_fingerprint`：
+  - **相同角色 + 相同实质操作重试**：返回原所属角色的缓存回执（`replayed=True`），库存、轮次支出、修订与审计均不重复写入；
+  - **不同角色或不同实质操作复用同一 `idempotency_key`**：强制抛出 `IdempotencyConflictError`，严禁返回无关回执或静默吞掉反馈。
 - 所有实际操作反馈强制携带 `idempotency_key`（SQLite `UNIQUE` 约束）与明确归属字段 `target_session_id`（Sprint 1.2 实施），并在**单一 `BEGIN IMMEDIATE` WAL 事务**内原子执行：
-  1. 幂等查重：若 `idempotency_key` 已提交，直接返回原回执，库存、`spent_in_session`、装备修订与流水均不重复写入；
-  2. **延迟反馈轮次归属校验**：实际支出按该操作实际发生时所属的 `target_session_id` 入账，而非一律记入当前最新 `ACTIVE` 轮次——例如在 A 轮完成调律、开启 B 轮后才补录该笔反馈时，仓库库存只扣减一次，支出记入 A 轮（更新 A 轮累计实耗与审计记录），**B 轮初始/已耗/剩余额度完全不变**；若系统无法自动确定操作归属轮次（如未绑定 `plan_id` 或时间跨轮次存疑），**必须暂停提交并由玩家显式指定归属轮次**（A 轮 / B 轮 / 轮次外历史补录），严禁静默猜测；
+  1. 幂等查重与冲突校验：按上述重试/冲突语义处理；
+  2. **延迟反馈轮次归属与装备顺序冲突校验**：实际支出按该操作实际发生时所属的 `target_session_id` 入账，而非一律记入当前最新 `ACTIVE` 轮次——例如在 A 轮完成调律、开启 B 轮后才补录该笔反馈时，仓库库存只扣减一次，支出记入 A 轮（更新 A 轮累计实耗与审计记录），**B 轮初始/已耗/剩余额度完全不变**；若系统无法自动确定操作归属轮次，**必须暂停提交并由玩家显式指定归属轮次**（A 轮 / B 轮 / 轮次外历史补录）。若同一装备**已录入更新的确认反馈**，后续补录的旧反馈**严禁覆盖当前已确认的新词条**（或携带过期 `expected_equipment_revision_id` / 回退调律进度）：可证明归属与顺序且不覆写现态的历史仅记账补录按规格入账，发生状态冲突时抛出 `EquipmentStateConflictError` 并全事务回滚，确保库存、装备与预算零部分更新；
   3. 更新装备状态（含玩家偏离建议改养其他装备、或二次强确认 `force_record_protected_consumption=true` 后如实记录受保护装备消耗并摘除配装引用）；
   4. 按游戏内真实消耗扣减 `resource_balances.quantity`（若本地库存登记偏低导致余额不足，返回需先校对真实库存的警示，绝不静默写成负库存）；
   5. **同步累加目标归属会话 `target_session_id` 的 `session_budget_caps.spent_in_session += actual_spent`**（无论玩家按建议操作还是偏离建议自选操作，均如实记入所属轮次支出）；若该轮次 `spent_in_session > initial_budget`，**如实记账**（`remaining_budget = 0`、`overspent_amount = spent_in_session - initial_budget`），输出超额提示，若为当前 `ACTIVE` 轮次则在后续重算中**立即停止推荐继续消耗该材料**；
@@ -172,5 +178,5 @@ erDiagram
   - `equipment_affixes`、`equipment_transmute_history`、`equipment_revisions`；
   - `loadouts` 与 `loadout_slots`（含 `selected_set_id`、`UNIQUE(loadout_id, slot_key)` 与 `UNIQUE(loadout_id, equipment_id)` 双唯一约束）；
   - `base_stat_snapshots`、`resource_balances`、`cultivation_sessions`（部分唯一索引保证每角色同时至多 1 个 `ACTIVE` 会话）、`session_budget_caps`；
-  - `action_cost_quotes`（保留 `equipment_id` 与 `applicable_equipment_revision_id` 绑定列）、`decision_plans`（随 `state_version` 递增自动标 `STALE`）、`action_feedbacks`（`idempotency_key UNIQUE` + `target_session_id` + 缓存回执 `receipt_json`）、`audit_events`。
-- **迁移前快照与备份恢复**：对已有旧版数据库执行 schema 升级前自动通过 `sqlite3.Connection.backup()` 生成 `backups/pre_migration_v{from}_to_v{to}_{ts}.db` 热快照；支持全量逻辑 JSON 导出（含角色、装备、配装、库存、最低保留量、本轮预算、报价、计划、回执与审计记录）与恢复（缺 `acknowledge_local_only=true` 明确拒绝，恢复前生成 `pre_restore_*.db` 保护快照，并返回“仅还原本地软件记录，无法撤销游戏内已发生操作”的显式提示）。
+  - `action_cost_quotes`（保留 `equipment_id` 与 `applicable_equipment_revision_id` 绑定列）、`decision_plans`（随 `state_version` 递增自动标 `STALE`）、`action_feedbacks`（`idempotency_key UNIQUE` + `request_fingerprint` + `target_equipment_id` + `target_session_id` + 缓存回执 `receipt_json`）、`audit_events`。
+- **迁移前快照与备份完整性恢复**：对已有旧版数据库执行 schema 升级前自动通过 `sqlite3.Connection.backup()` 生成 `backups/pre_migration_v{from}_to_v{to}_{ts}.db` 热快照；逻辑 JSON 导出必须在**同一读事务快照**内读取 `schema_version` 与全部 15 张表；恢复前按 `backup_format_version` 与 `schema_version` 严格校验必需表清单、禁止未知表/未知列/缺必填列/缺表（含 `tables: {}`）及内存试恢复验外键与约束，校验任一失败立即报错且现有档案保持完整；通过校验并确认 `acknowledge_local_only=true` 后方才生成 `pre_restore_*.db` 并原子恢复，返回“仅还原本地软件记录，无法撤销游戏内已发生操作”的显式提示。

@@ -10,6 +10,7 @@ from yanyun_optimizer.adapters.sqlite.backup import (
 from yanyun_optimizer.adapters.sqlite.connection import (
     immediate_transaction,
     open_sqlite_connection,
+    read_snapshot_transaction,
 )
 from yanyun_optimizer.adapters.sqlite.migrations import (
     LATEST_SCHEMA_VERSION,
@@ -33,5 +34,6 @@ __all__ = [
     "get_schema_version",
     "immediate_transaction",
     "open_sqlite_connection",
+    "read_snapshot_transaction",
     "restore_logical_json",
 ]

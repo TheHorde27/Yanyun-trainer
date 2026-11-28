@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 
 from yanyun_optimizer.domain.enums import (
     SET_BEARING_SLOT_TYPES,
@@ -24,6 +26,7 @@ from yanyun_optimizer.domain.errors import (
 )
 from yanyun_optimizer.domain.models import (
     ActionCostQuote,
+    ActionFeedbackRequest,
     Character,
     Equipment,
     Loadout,
@@ -309,3 +312,53 @@ def evaluate_quote_applicability(
     ):
         return False, "RULE_QUOTE_SPEC_MISMATCH"
     return True, None
+
+
+def equipment_state_affects_quote_or_preview(existing: Equipment, updated: Equipment) -> bool:
+    """Return True if any field affecting cost quotes or transmutation previews changed."""
+    return (
+        existing.slot_type != updated.slot_type
+        or existing.weapon_subtype != updated.weapon_subtype
+        or existing.rarity != updated.rarity
+        or existing.origin_tier != updated.origin_tier
+        or existing.current_tier != updated.current_tier
+        or existing.is_chengyin != updated.is_chengyin
+        or existing.unlocked_set_ids != updated.unlocked_set_ids
+        or existing.affixes != updated.affixes
+        or existing.tuned_count != updated.tuned_count
+        or existing.is_fully_tuned != updated.is_fully_tuned
+        or existing.transmute_status != updated.transmute_status
+        or existing.transmute_history_completeness != updated.transmute_history_completeness
+        or existing.transmuted_slot_index != updated.transmuted_slot_index
+        or existing.historical_transmuted_stats != updated.historical_transmuted_stats
+        or existing.transmute_history != updated.transmute_history
+        or existing.last_transmute_at != updated.last_transmute_at
+        or existing.cooldown_evidence != updated.cooldown_evidence
+        or existing.last_reset_at != updated.last_reset_at
+        or existing.reset_count != updated.reset_count
+        or existing.dingyin_reforge_count != updated.dingyin_reforge_count
+    )
+
+
+def compute_feedback_fingerprint(request: ActionFeedbackRequest) -> str:
+    """Compute a deterministic SHA-256 fingerprint over all substantial feedback fields.
+
+    Used to distinguish true idempotent retries (same character + same operation) from
+    conflicting idempotency_key reuse by another character or different operation.
+    """
+    canonical_payload = {
+        "character_id": request.character_id,
+        "action_type": request.action_type.value,
+        "attribution_mode": request.attribution_mode.value,
+        "target_session_id": request.target_session_id,
+        "plan_id": request.plan_id,
+        "target_equipment_mutation": (
+            asdict(request.target_equipment_mutation)
+            if request.target_equipment_mutation is not None
+            else None
+        ),
+        "consumed_equipments": [asdict(c) for c in request.consumed_equipments],
+        "resource_spends": [asdict(s) for s in request.resource_spends],
+    }
+    encoded = json.dumps(canonical_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()

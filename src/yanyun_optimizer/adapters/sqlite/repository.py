@@ -32,9 +32,13 @@ from yanyun_optimizer.domain.enums import (
     TransmuteStatus,
 )
 from yanyun_optimizer.domain.errors import (
+    CrossCharacterOwnershipError,
     DomainError,
     EntityNotFoundError,
+    EquipmentStateConflictError,
+    IdempotencyConflictError,
     InsufficientResourceStockError,
+    InvalidEquipmentLifecycleError,
     SessionAlreadyActiveError,
     SessionAttributionRequiredError,
 )
@@ -62,6 +66,8 @@ from yanyun_optimizer.domain.models import (
 )
 from yanyun_optimizer.domain.policies import (
     check_protected_consumption,
+    compute_feedback_fingerprint,
+    equipment_state_affects_quote_or_preview,
     evaluate_quote_applicability,
     is_eligible_material_candidate,
     validate_loadout_slots,
@@ -221,38 +227,103 @@ class SqliteCharacterRepository:
     # ------------------------------------------------------------------
 
     def save_character(self, character: Character) -> Character:
+        """Create/update a character without letting stale objects overwrite version/loadout."""
         conn = self._connect()
+        now_iso = utc_now_iso()
         try:
             with immediate_transaction(conn):
-                conn.execute(
-                    """
-                    INSERT INTO characters (
-                        character_id, name, server, game_version, rule_tier, season_phase,
-                        active_loadout_id, state_version, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(character_id) DO UPDATE SET
-                        name = excluded.name,
-                        server = excluded.server,
-                        game_version = excluded.game_version,
-                        rule_tier = excluded.rule_tier,
-                        season_phase = excluded.season_phase,
-                        active_loadout_id = excluded.active_loadout_id,
-                        state_version = excluded.state_version,
-                        updated_at = excluded.updated_at;
-                    """,
-                    (
+                existing = self._get_character_in_conn(conn, character.character_id)
+                if existing is None:
+                    if character.active_loadout_id is not None:
+                        raise DomainError(
+                            code="INVALID_INITIAL_ACTIVE_LOADOUT",
+                            message=(
+                                "A newly created character cannot reference active_loadout_id "
+                                "before the loadout is created; call set_active_loadout() after "
+                                "saving the loadout."
+                            ),
+                        )
+                    conn.execute(
+                        """
+                        INSERT INTO characters (
+                            character_id, name, server, game_version, rule_tier, season_phase,
+                            active_loadout_id, state_version, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, NULL, 1, ?, ?);
+                        """,
+                        (
+                            character.character_id,
+                            character.name,
+                            character.server,
+                            character.game_version,
+                            character.rule_tier,
+                            character.season_phase,
+                            character.created_at,
+                            now_iso,
+                        ),
+                    )
+                    self._append_audit_event(
+                        conn,
                         character.character_id,
-                        character.name,
-                        character.server,
-                        character.game_version,
-                        character.rule_tier,
-                        character.season_phase,
-                        character.active_loadout_id,
-                        character.state_version,
-                        character.created_at,
-                        character.updated_at,
-                    ),
-                )
+                        "CHARACTER_CREATED",
+                        {
+                            "name": character.name,
+                            "server": character.server,
+                            "game_version": character.game_version,
+                            "rule_tier": character.rule_tier,
+                        },
+                        now_iso,
+                    )
+                else:
+                    planning_changed = (
+                        existing.server != character.server
+                        or existing.game_version != character.game_version
+                        or existing.rule_tier != character.rule_tier
+                        or existing.season_phase != character.season_phase
+                    )
+                    # Preserve repository-managed state_version and active_loadout_id!
+                    conn.execute(
+                        """
+                        UPDATE characters
+                        SET name = ?, server = ?, game_version = ?, rule_tier = ?,
+                            season_phase = ?, updated_at = ?
+                        WHERE character_id = ?;
+                        """,
+                        (
+                            character.name,
+                            character.server,
+                            character.game_version,
+                            character.rule_tier,
+                            character.season_phase,
+                            now_iso,
+                            character.character_id,
+                        ),
+                    )
+                    if planning_changed:
+                        new_ver, stale_ids = self._bump_state_version_and_stale_plans(
+                            conn, character.character_id, now_iso
+                        )
+                        self._append_audit_event(
+                            conn,
+                            character.character_id,
+                            "CHARACTER_PLANNING_FIELDS_UPDATED",
+                            {
+                                "server": character.server,
+                                "game_version": character.game_version,
+                                "rule_tier": character.rule_tier,
+                                "season_phase": character.season_phase,
+                                "state_version": new_ver,
+                                "invalidated_plan_ids": list(stale_ids),
+                            },
+                            now_iso,
+                        )
+                    elif existing.name != character.name:
+                        self._append_audit_event(
+                            conn,
+                            character.character_id,
+                            "CHARACTER_RENAMED",
+                            {"previous_name": existing.name, "new_name": character.name},
+                            now_iso,
+                        )
             loaded = self._get_character_in_conn(conn, character.character_id)
             assert loaded is not None
             return loaded
@@ -632,27 +703,101 @@ class SqliteCharacterRepository:
     def save_equipment(
         self, equipment: Equipment, *, revision_reason: str = "UPSERT_EQUIPMENT"
     ) -> Equipment:
+        """Create or edit an equipment entity with lifecycle protection and revision rotation."""
         conn = self._connect()
         now_iso = utc_now_iso()
         try:
             with immediate_transaction(conn):
+                if self._get_character_in_conn(conn, equipment.character_id) is None:
+                    raise EntityNotFoundError(
+                        code="CHARACTER_NOT_FOUND",
+                        message=f"Character '{equipment.character_id}' does not exist.",
+                    )
                 existing = self._get_equipment_in_conn(conn, equipment.equipment_id)
-                prev_rev = existing.revision_id if existing is not None else None
+                if existing is not None and existing.character_id != equipment.character_id:
+                    raise CrossCharacterOwnershipError(
+                        code="CROSS_CHARACTER_EQUIPMENT_CONFLICT",
+                        message=(
+                            f"Equipment '{equipment.equipment_id}' belongs to character "
+                            f"'{existing.character_id}' and cannot be overwritten by "
+                            f"'{equipment.character_id}'."
+                        ),
+                    )
+
+                terminal_statuses = {
+                    LifecycleStatus.CONSUMED_AS_MATERIAL,
+                    LifecycleStatus.DISMANTLED,
+                }
+                if equipment.lifecycle_status in terminal_statuses and (
+                    existing is None or existing.lifecycle_status != equipment.lifecycle_status
+                ):
+                    raise InvalidEquipmentLifecycleError(
+                        code="LIFECYCLE_CONSUMPTION_REQUIRES_FEEDBACK",
+                        message=(
+                            "Normal save_equipment cannot transition equipment to "
+                            f"'{equipment.lifecycle_status.value}'; use submit_action_feedback() "
+                            "so protected-asset confirmation, loadout detachment, and audit "
+                            "logging are enforced."
+                        ),
+                    )
+                if (
+                    existing is not None
+                    and existing.lifecycle_status in terminal_statuses
+                    and equipment.lifecycle_status != existing.lifecycle_status
+                ):
+                    raise InvalidEquipmentLifecycleError(
+                        code="INVALID_LIFECYCLE_TRANSITION",
+                        message=(
+                            f"Cannot transition equipment '{equipment.equipment_id}' out of "
+                            f"terminal lifecycle '{existing.lifecycle_status.value}'."
+                        ),
+                    )
+                if equipment.lifecycle_status == LifecycleStatus.STORED_IN_ARMORY:
+                    refs = self._referenced_loadout_ids_for_equipment(conn, equipment.equipment_id)
+                    if refs:
+                        raise InvalidEquipmentLifecycleError(
+                            code="EQUIPMENT_REFERENCED_BY_LOADOUT",
+                            message=(
+                                f"Unequip equipment '{equipment.equipment_id}' from loadouts "
+                                f"{list(refs)} before storing it in armory."
+                            ),
+                        )
+
+                to_save = equipment
+                prev_rev: str | None = None
+                record_rev_reason: str | None = revision_reason
+                if existing is not None:
+                    prev_rev = existing.revision_id
+                    if equipment_state_affects_quote_or_preview(existing, equipment):
+                        new_rev_id = new_uuid7()
+                        preview = equipment.in_game_preview_pool
+                        if preview is not None and preview.equipment_revision_id != new_rev_id:
+                            preview = None
+                        to_save = replace(
+                            equipment,
+                            revision_id=new_rev_id,
+                            in_game_preview_pool=preview,
+                        )
+                    else:
+                        to_save = replace(equipment, revision_id=existing.revision_id)
+                        record_rev_reason = None
+
                 self._upsert_equipment_in_conn(
                     conn,
-                    equipment,
-                    revision_reason=revision_reason,
+                    to_save,
+                    revision_reason=record_rev_reason,
                     previous_revision_id=prev_rev,
                     now_iso=now_iso,
                 )
-                self._bump_state_version_and_stale_plans(conn, equipment.character_id, now_iso)
+                self._bump_state_version_and_stale_plans(conn, to_save.character_id, now_iso)
                 self._append_audit_event(
                     conn,
-                    equipment.character_id,
+                    to_save.character_id,
                     "EQUIPMENT_SAVED",
                     {
-                        "equipment_id": equipment.equipment_id,
-                        "revision_id": equipment.revision_id,
+                        "equipment_id": to_save.equipment_id,
+                        "revision_id": to_save.revision_id,
+                        "previous_revision_id": prev_rev,
                         "reason": revision_reason,
                     },
                     now_iso,
@@ -769,6 +914,54 @@ class SqliteCharacterRepository:
         now_iso = utc_now_iso()
         try:
             with immediate_transaction(conn):
+                if self._get_character_in_conn(conn, loadout.character_id) is None:
+                    raise EntityNotFoundError(
+                        code="CHARACTER_NOT_FOUND",
+                        message=f"Character '{loadout.character_id}' does not exist.",
+                    )
+                existing_ld = conn.execute(
+                    "SELECT character_id FROM loadouts WHERE loadout_id = ?;",
+                    (loadout.loadout_id,),
+                ).fetchone()
+                if (
+                    existing_ld is not None
+                    and str(existing_ld["character_id"]) != loadout.character_id
+                ):
+                    raise CrossCharacterOwnershipError(
+                        code="CROSS_CHARACTER_LOADOUT_CONFLICT",
+                        message=(
+                            f"Loadout '{loadout.loadout_id}' belongs to character "
+                            f"'{existing_ld['character_id']}' and cannot be overwritten by "
+                            f"'{loadout.character_id}'."
+                        ),
+                    )
+
+                for slot in loadout.slots:
+                    if slot.loadout_id != loadout.loadout_id:
+                        raise DomainError(
+                            code="LOADOUT_SLOT_ID_MISMATCH",
+                            message=(
+                                f"Slot loadout_id '{slot.loadout_id}' does not match "
+                                f"target loadout '{loadout.loadout_id}'."
+                            ),
+                        )
+                    owner_row = conn.execute(
+                        "SELECT character_id FROM equipments WHERE equipment_id = ?;",
+                        (slot.equipment_id,),
+                    ).fetchone()
+                    if (
+                        owner_row is not None
+                        and str(owner_row["character_id"]) != loadout.character_id
+                    ):
+                        raise CrossCharacterOwnershipError(
+                            code="CROSS_CHARACTER_EQUIPMENT_REFERENCE",
+                            message=(
+                                f"Equipment '{slot.equipment_id}' belongs to character "
+                                f"'{owner_row['character_id']}' and cannot be equipped by "
+                                f"'{loadout.character_id}'."
+                            ),
+                        )
+
                 eq_rows = conn.execute(
                     "SELECT * FROM equipments WHERE character_id = ?;",
                     (loadout.character_id,),
@@ -879,6 +1072,34 @@ class SqliteCharacterRepository:
         now_iso = utc_now_iso()
         try:
             with immediate_transaction(conn):
+                existing = conn.execute(
+                    "SELECT character_id FROM base_stat_snapshots WHERE snapshot_id = ?;",
+                    (snapshot.snapshot_id,),
+                ).fetchone()
+                if (
+                    existing is not None
+                    and str(existing["character_id"]) != snapshot.character_id
+                ):
+                    raise CrossCharacterOwnershipError(
+                        code="CROSS_CHARACTER_SNAPSHOT_CONFLICT",
+                        message=(
+                            f"BaseStatSnapshot '{snapshot.snapshot_id}' belongs to character "
+                            f"'{existing['character_id']}'."
+                        ),
+                    )
+                if snapshot.bound_loadout_id is not None:
+                    ld_row = conn.execute(
+                        "SELECT character_id FROM loadouts WHERE loadout_id = ?;",
+                        (snapshot.bound_loadout_id,),
+                    ).fetchone()
+                    if ld_row is not None and str(ld_row["character_id"]) != snapshot.character_id:
+                        raise CrossCharacterOwnershipError(
+                            code="CROSS_CHARACTER_LOADOUT_REFERENCE",
+                            message=(
+                                f"Loadout '{snapshot.bound_loadout_id}' does not belong to "
+                                f"character '{snapshot.character_id}'."
+                            ),
+                        )
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO base_stat_snapshots (
@@ -1246,14 +1467,37 @@ class SqliteCharacterRepository:
         now_iso = utc_now_iso()
         try:
             with immediate_transaction(conn):
+                existing_q = conn.execute(
+                    "SELECT character_id FROM action_cost_quotes WHERE quote_id = ?;",
+                    (quote.quote_id,),
+                ).fetchone()
+                if (
+                    existing_q is not None
+                    and str(existing_q["character_id"]) != quote.character_id
+                ):
+                    raise CrossCharacterOwnershipError(
+                        code="CROSS_CHARACTER_QUOTE_CONFLICT",
+                        message=(
+                            f"ActionCostQuote '{quote.quote_id}' belongs to character "
+                            f"'{existing_q['character_id']}'."
+                        ),
+                    )
                 if quote.equipment_id is not None:
                     eq = self._get_equipment_in_conn(conn, quote.equipment_id)
-                    if eq is None or eq.character_id != quote.character_id:
+                    if eq is None:
                         raise EntityNotFoundError(
                             code="EQUIPMENT_NOT_FOUND",
                             message=(
                                 f"Quoted equipment '{quote.equipment_id}' not found for "
                                 f"character '{quote.character_id}'."
+                            ),
+                        )
+                    if eq.character_id != quote.character_id:
+                        raise CrossCharacterOwnershipError(
+                            code="CROSS_CHARACTER_EQUIPMENT_REFERENCE",
+                            message=(
+                                f"Quoted equipment '{quote.equipment_id}' belongs to character "
+                                f"'{eq.character_id}'."
                             ),
                         )
                 conn.execute(
@@ -1363,6 +1607,44 @@ class SqliteCharacterRepository:
         conn = self._connect()
         try:
             with immediate_transaction(conn):
+                existing_p = conn.execute(
+                    "SELECT character_id FROM decision_plans WHERE plan_id = ?;",
+                    (plan.plan_id,),
+                ).fetchone()
+                if existing_p is not None and str(existing_p["character_id"]) != plan.character_id:
+                    raise CrossCharacterOwnershipError(
+                        code="CROSS_CHARACTER_PLAN_CONFLICT",
+                        message=(
+                            f"DecisionPlan '{plan.plan_id}' belongs to character "
+                            f"'{existing_p['character_id']}'."
+                        ),
+                    )
+                if plan.loadout_id is not None:
+                    ld_row = conn.execute(
+                        "SELECT character_id FROM loadouts WHERE loadout_id = ?;",
+                        (plan.loadout_id,),
+                    ).fetchone()
+                    if ld_row is not None and str(ld_row["character_id"]) != plan.character_id:
+                        raise CrossCharacterOwnershipError(
+                            code="CROSS_CHARACTER_LOADOUT_REFERENCE",
+                            message=(
+                                f"Loadout '{plan.loadout_id}' does not belong to "
+                                f"character '{plan.character_id}'."
+                            ),
+                        )
+                if plan.session_id is not None:
+                    s_row = conn.execute(
+                        "SELECT character_id FROM cultivation_sessions WHERE session_id = ?;",
+                        (plan.session_id,),
+                    ).fetchone()
+                    if s_row is not None and str(s_row["character_id"]) != plan.character_id:
+                        raise CrossCharacterOwnershipError(
+                            code="CROSS_CHARACTER_SESSION_REFERENCE",
+                            message=(
+                                f"Session '{plan.session_id}' does not belong to "
+                                f"character '{plan.character_id}'."
+                            ),
+                        )
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO decision_plans (
@@ -1634,14 +1916,32 @@ class SqliteCharacterRepository:
 
         conn = self._connect()
         now_iso = utc_now_iso()
+        request_fingerprint = compute_feedback_fingerprint(request)
         try:
             with immediate_transaction(conn):
-                # 1. Idempotency check (AC-024, AC-049)
+                # 1. Idempotency check with strict character & operation conflict detection
                 existing_fb = conn.execute(
-                    "SELECT receipt_json FROM action_feedbacks WHERE idempotency_key = ?;",
+                    "SELECT character_id, request_fingerprint, receipt_json "
+                    "FROM action_feedbacks WHERE idempotency_key = ?;",
                     (request.idempotency_key,),
                 ).fetchone()
                 if existing_fb is not None:
+                    if str(existing_fb["character_id"]) != request.character_id:
+                        raise IdempotencyConflictError(
+                            code="IDEMPOTENCY_KEY_CONFLICT_OTHER_CHARACTER",
+                            message=(
+                                f"idempotency_key '{request.idempotency_key}' was already used "
+                                "by a different character."
+                            ),
+                        )
+                    if str(existing_fb["request_fingerprint"]) != request_fingerprint:
+                        raise IdempotencyConflictError(
+                            code="IDEMPOTENCY_KEY_CONFLICT_DIFFERENT_OPERATION",
+                            message=(
+                                f"idempotency_key '{request.idempotency_key}' was already used "
+                                "for a different substantial operation."
+                            ),
+                        )
                     return _receipt_from_json(str(existing_fb["receipt_json"]), replayed=True)
 
                 if self._get_character_in_conn(conn, request.character_id) is None:
@@ -1653,17 +1953,81 @@ class SqliteCharacterRepository:
                 # 2. Resolve session attribution (AC-051)
                 resolved_session_id = self._resolve_feedback_session(conn, request)
 
-                # 3. Apply target equipment mutation if present
+                # 3. Apply target equipment mutation with delayed/stale conflict guards
                 updated_eq_id: str | None = None
                 new_eq_rev_id: str | None = None
                 if request.target_equipment_mutation is not None:
                     mut = request.target_equipment_mutation
                     target_eq = self._get_equipment_in_conn(conn, mut.equipment_id)
-                    if target_eq is None or target_eq.character_id != request.character_id:
+                    if target_eq is None:
                         raise EntityNotFoundError(
                             code="EQUIPMENT_NOT_FOUND",
                             message=f"Target equipment '{mut.equipment_id}' not found.",
                         )
+                    if target_eq.character_id != request.character_id:
+                        raise CrossCharacterOwnershipError(
+                            code="CROSS_CHARACTER_EQUIPMENT_CONFLICT",
+                            message=(
+                                f"Target equipment '{mut.equipment_id}' does not belong to "
+                                f"character '{request.character_id}'."
+                            ),
+                        )
+                    if target_eq.lifecycle_status in {
+                        LifecycleStatus.DISMANTLED,
+                        LifecycleStatus.CONSUMED_AS_MATERIAL,
+                    }:
+                        raise EquipmentStateConflictError(
+                            code="TERMINAL_EQUIPMENT_MUTATION_CONFLICT",
+                            message=(
+                                f"Equipment '{target_eq.equipment_id}' is already in terminal "
+                                f"lifecycle '{target_eq.lifecycle_status.value}' and cannot "
+                                "accept affix or state mutations."
+                            ),
+                        )
+                    if (
+                        mut.expected_equipment_revision_id is not None
+                        and mut.expected_equipment_revision_id != target_eq.revision_id
+                    ):
+                        raise EquipmentStateConflictError(
+                            code="STALE_EQUIPMENT_REVISION",
+                            message=(
+                                f"Expected equipment revision "
+                                f"'{mut.expected_equipment_revision_id}', but current revision is "
+                                f"'{target_eq.revision_id}'."
+                            ),
+                        )
+                    latest_fb_row = conn.execute(
+                        "SELECT MAX(occurred_at) AS latest_at FROM action_feedbacks "
+                        "WHERE character_id = ? AND target_equipment_id = ?;",
+                        (request.character_id, target_eq.equipment_id),
+                    ).fetchone()
+                    if (
+                        latest_fb_row is not None
+                        and latest_fb_row["latest_at"] is not None
+                        and request.occurred_at < str(latest_fb_row["latest_at"])
+                    ):
+                        raise EquipmentStateConflictError(
+                            code="DELAYED_EQUIPMENT_MUTATION_CONFLICT",
+                            message=(
+                                f"Equipment '{target_eq.equipment_id}' already has a newer "
+                                f"confirmed feedback at '{latest_fb_row['latest_at']}'; "
+                                f"older delayed feedback at '{request.occurred_at}' cannot "
+                                "overwrite newer confirmed affixes."
+                            ),
+                        )
+                    if (
+                        mut.tuned_count is not None
+                        and mut.tuned_count < target_eq.tuned_count
+                        and request.action_type != FeedbackActionType.TUNING_RESET
+                    ):
+                        raise EquipmentStateConflictError(
+                            code="EQUIPMENT_PROGRESS_REGRESSION",
+                            message=(
+                                f"Non-reset feedback cannot lower tuned_count from "
+                                f"{target_eq.tuned_count} to {mut.tuned_count}."
+                            ),
+                        )
+
                     prev_rev = target_eq.revision_id
                     mutated_eq = self._apply_equipment_mutation(target_eq, mut, now_iso)
                     self._upsert_equipment_in_conn(
@@ -1692,10 +2056,18 @@ class SqliteCharacterRepository:
                             ),
                         )
                     c_eq = self._get_equipment_in_conn(conn, consumed.equipment_id)
-                    if c_eq is None or c_eq.character_id != request.character_id:
+                    if c_eq is None:
                         raise EntityNotFoundError(
                             code="EQUIPMENT_NOT_FOUND",
                             message=f"Consumed equipment '{consumed.equipment_id}' not found.",
+                        )
+                    if c_eq.character_id != request.character_id:
+                        raise CrossCharacterOwnershipError(
+                            code="CROSS_CHARACTER_EQUIPMENT_CONFLICT",
+                            message=(
+                                f"Consumed equipment '{consumed.equipment_id}' does not belong "
+                                f"to character '{request.character_id}'."
+                            ),
                         )
                     ref_loadouts = self._referenced_loadout_ids_for_equipment(
                         conn, c_eq.equipment_id
@@ -1873,18 +2245,20 @@ class SqliteCharacterRepository:
                 conn.execute(
                     """
                     INSERT INTO action_feedbacks (
-                        feedback_id, idempotency_key, character_id, action_type,
-                        attribution_mode, target_session_id, plan_id, notes,
-                        occurred_at, receipt_json, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        feedback_id, idempotency_key, request_fingerprint, character_id,
+                        action_type, attribution_mode, target_session_id, target_equipment_id,
+                        plan_id, notes, occurred_at, receipt_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,
                     (
                         feedback_id,
                         request.idempotency_key,
+                        request_fingerprint,
                         request.character_id,
                         request.action_type.value,
                         request.attribution_mode.value,
                         resolved_session_id,
+                        updated_eq_id,
                         request.plan_id,
                         request.notes,
                         request.occurred_at,

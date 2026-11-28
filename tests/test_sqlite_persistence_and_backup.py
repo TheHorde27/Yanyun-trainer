@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -28,13 +30,17 @@ from yanyun_optimizer.domain import (
     CooldownEvidence,
     CostQuoteSource,
     DecisionPlanRecord,
+    DomainError,
     Equipment,
     EquipmentAffix,
     FeedbackActionType,
+    InvalidEquipmentLifecycleError,
     InvalidSetSelectionError,
+    LifecycleStatus,
     Loadout,
     LoadoutSlot,
     LoadoutSlotKey,
+    PlanStatus,
     PreviewPoolSnapshot,
     Rarity,
     ResourceBalance,
@@ -440,3 +446,252 @@ def test_logical_json_backup_and_restore_requires_local_only_acknowledgement(
     assert sess is not None
     cap = sess.get_cap("transmute_stone", "115")
     assert cap is not None and cap.initial_budget == 2 and cap.remaining_budget == 2
+
+
+def test_restore_rejects_empty_missing_tables_bad_schema_and_preserves_live_db(
+    tmp_path: Path,
+) -> None:
+    """Finding 1: Backup integrity validation rejects partial/invalid payloads without data loss."""
+    db_path = tmp_path / "integrity.db"
+    repo = SqliteCharacterRepository(db_path)
+    char_id = new_uuid7()
+    repo.save_character(Character(character_id=char_id, name="完整档案"))
+    repo.set_resource_balance(
+        ResourceBalance(char_id, "transmute_stone", "115", quantity=9, safety_floor=1)
+    )
+    valid_export = export_logical_json(db_path)
+
+    # 1) tables: {} must fail and leave existing archive untouched
+    empty_tables: dict[str, Any] = {**valid_export, "tables": {}}
+    with pytest.raises(DomainError) as exc_empty:
+        restore_logical_json(db_path, empty_tables, acknowledge_local_only=True)
+    assert exc_empty.value.code == "MISSING_BACKUP_TABLES"
+
+    # 2) Missing a single required table must fail
+    missing_one_tables = dict(valid_export["tables"])
+    del missing_one_tables["equipments"]
+    with pytest.raises(DomainError) as exc_missing:
+        restore_logical_json(
+            db_path, {**valid_export, "tables": missing_one_tables}, acknowledge_local_only=True
+        )
+    assert exc_missing.value.code == "MISSING_BACKUP_TABLES"
+
+    # 3) Unknown extra table must fail
+    extra_table = dict(valid_export["tables"])
+    extra_table["rogue_table"] = []
+    with pytest.raises(DomainError) as exc_extra:
+        restore_logical_json(
+            db_path, {**valid_export, "tables": extra_table}, acknowledge_local_only=True
+        )
+    assert exc_extra.value.code == "UNKNOWN_BACKUP_TABLES"
+
+    # 4) Invalid/missing schema_version (None, bool, 0, future) must fail
+    for bad_ver in (None, True, 0, -1, "1", LATEST_SCHEMA_VERSION + 1):
+        with pytest.raises(DomainError):
+            restore_logical_json(
+                db_path, {**valid_export, "schema_version": bad_ver}, acknowledge_local_only=True
+            )
+
+    # 5) Unknown column in row must fail
+    bad_col_tables = {k: list(v) for k, v in valid_export["tables"].items()}
+    bad_col_tables["characters"] = [{**bad_col_tables["characters"][0], "bogus_col": 123}]
+    with pytest.raises(DomainError) as exc_col:
+        restore_logical_json(
+            db_path, {**valid_export, "tables": bad_col_tables}, acknowledge_local_only=True
+        )
+    assert exc_col.value.code == "UNKNOWN_BACKUP_COLUMN"
+
+    # 6) Missing required NOT NULL column must fail
+    missing_col_tables = {k: list(v) for k, v in valid_export["tables"].items()}
+    char_row_incomplete = dict(missing_col_tables["characters"][0])
+    del char_row_incomplete["name"]
+    missing_col_tables["characters"] = [char_row_incomplete]
+    with pytest.raises(DomainError) as exc_req:
+        restore_logical_json(
+            db_path, {**valid_export, "tables": missing_col_tables}, acknowledge_local_only=True
+        )
+    assert exc_req.value.code == "MISSING_REQUIRED_BACKUP_COLUMN"
+
+    # 7) Foreign key violation inside payload must fail without touching live DB
+    bad_fk_tables = {k: list(v) for k, v in valid_export["tables"].items()}
+    bad_fk_tables["resource_balances"] = [
+        {**bad_fk_tables["resource_balances"][0], "character_id": "nonexistent-char"}
+    ]
+    with pytest.raises(DomainError) as exc_fk:
+        restore_logical_json(
+            db_path, {**valid_export, "tables": bad_fk_tables}, acknowledge_local_only=True
+        )
+    assert exc_fk.value.code == "INVALID_BACKUP_CONSTRAINTS"
+
+    # 8) Logical export read-snapshot isolation: concurrent writes do not leak mid-snapshot
+    from yanyun_optimizer.adapters.sqlite import open_sqlite_connection, read_snapshot_transaction
+
+    reader = open_sqlite_connection(db_path)
+    try:
+        with read_snapshot_transaction(reader):
+            before_chars = reader.execute("SELECT character_id FROM characters;").fetchall()
+            # Concurrent writer commits a new character while snapshot is open
+            other_char = new_uuid7()
+            repo.save_character(Character(character_id=other_char, name="并发写入角色"))
+            after_chars = reader.execute("SELECT character_id FROM characters;").fetchall()
+            assert [r["character_id"] for r in before_chars] == [
+                r["character_id"] for r in after_chars
+            ]
+    finally:
+        reader.close()
+
+    # Live DB must remain 100% intact after all failed restore attempts
+    live = SqliteCharacterRepository(db_path)
+    char_live = live.get_character(char_id)
+    bal_live = live.get_resource_balance(char_id, "transmute_stone", "115")
+    assert char_live is not None and char_live.name == "完整档案"
+    assert bal_live is not None and bal_live.quantity == 9
+
+
+def test_stale_character_rename_does_not_clobber_state_version_or_active_loadout(
+    tmp_path: Path,
+) -> None:
+    """Finding 2: Stale Character rename preserves version/loadout; planning edit bumps version."""
+    repo = SqliteCharacterRepository(tmp_path / "char_ver.db")
+    char_id = new_uuid7()
+    stale_char = repo.save_character(Character(character_id=char_id, name="初名", rule_tier=115))
+    assert stale_char.state_version == 1
+    assert stale_char.active_loadout_id is None
+
+    repo.save_loadout(
+        Loadout(
+            loadout_id="L1",
+            character_id=char_id,
+            name="横刀",
+            path_id="lieshi_jun",
+            martial_art_main_id="zhanxue_hengdao",
+            martial_art_sub_id="shifang_modao",
+            slots=(),
+        )
+    )
+    after_switch = repo.set_active_loadout(char_id, "L1")
+    assert after_switch.active_loadout_id == "L1"
+    ver_after_switch = after_switch.state_version
+    assert ver_after_switch > 1
+
+    plan = repo.save_decision_plan(
+        DecisionPlanRecord("P1", char_id, None, "L1", ver_after_switch, summary="有效计划")
+    )
+
+    # Rename using the STALE character object (state_version=1, active_loadout_id=None)
+    renamed = repo.save_character(replace(stale_char, name="新名号"))
+    assert renamed.name == "新名号"
+    assert renamed.active_loadout_id == "L1"
+    assert renamed.state_version == ver_after_switch
+    plans_after_rename = {p.plan_id: p for p in repo.list_decision_plans(char_id)}
+    assert plans_after_rename[plan.plan_id].status == PlanStatus.ACTIVE
+
+    # Planning-relevant change (game_version / rule_tier) bumps state_version and stales plans
+    upgraded = repo.save_character(replace(stale_char, name="新名号", game_version="2.9.6A"))
+    assert upgraded.active_loadout_id == "L1"
+    assert upgraded.game_version == "2.9.6A"
+    assert upgraded.state_version == ver_after_switch + 1
+    plans_after_upgrade = {p.plan_id: p for p in repo.list_decision_plans(char_id)}
+    assert plans_after_upgrade[plan.plan_id].status == PlanStatus.STALE
+
+
+def test_save_equipment_blocks_direct_dismantle_bypass_and_rotates_revision_invalidating_quote(
+    tmp_path: Path,
+) -> None:
+    """Finding 3: save_equipment blocks direct dismantle bypass and rotates revision on edits."""
+    repo = SqliteCharacterRepository(tmp_path / "eq_lifecycle.db")
+    char_id = new_uuid7()
+    repo.save_character(Character(character_id=char_id, name="防绕过侠"))
+
+    init_rev = new_uuid7()
+    ring = Equipment(
+        equipment_id=new_uuid7(),
+        character_id=char_id,
+        revision_id=init_rev,
+        slot_type=SlotType.RING,
+        rarity=Rarity.GOLD,
+        name="受保护金环",
+        origin_tier=115,
+        current_tier=115,
+        initial_set_id="feisun",
+        unlocked_set_ids=("feisun",),
+        affixes=(EquipmentAffix(AffixPositionKind.INITIAL, 0, "min_phys_atk", 50.0),),
+        tuned_count=0,
+        in_game_preview_pool=PreviewPoolSnapshot(
+            library_id="crit_6",
+            candidate_stat_ids=("crit_rate", "max_phys_atk"),
+            equipment_revision_id=init_rev,
+            captured_at="2026-11-28T10:00:00+00:00",
+        ),
+        graduated_for_paths=("lieshi_jun",),
+        is_locked=True,
+    )
+    saved_ring = repo.save_equipment(ring)
+    repo.save_loadout(
+        Loadout(
+            loadout_id="L1",
+            character_id=char_id,
+            name="横刀",
+            path_id="lieshi_jun",
+            martial_art_main_id="zhanxue_hengdao",
+            martial_art_sub_id="shifang_modao",
+            slots=(LoadoutSlot("L1", LoadoutSlotKey.RING, saved_ring.equipment_id, "feisun"),),
+        )
+    )
+    repo.save_cost_quote(
+        ActionCostQuote(
+            quote_id="Q_RING",
+            character_id=char_id,
+            source=CostQuoteSource.PLAYER_CONFIRMED_IN_GAME_QUOTE,
+            equipment_id=saved_ring.equipment_id,
+            applicable_equipment_revision_id=saved_ring.revision_id,
+            server="CN",
+            game_version="2.9.5B",
+            current_tier=115,
+            rarity=Rarity.GOLD,
+            slot_type=SlotType.RING,
+            target_slot_index=1,
+            operation_type=FeedbackActionType.TUNE_NEXT_SLOT,
+            costs={"lvzhun_stone": 4},
+        )
+    )
+
+    # 1) Direct save_equipment as DISMANTLED or CONSUMED_AS_MATERIAL must be rejected
+    for forbidden_status in (LifecycleStatus.DISMANTLED, LifecycleStatus.CONSUMED_AS_MATERIAL):
+        with pytest.raises(InvalidEquipmentLifecycleError) as exc_lc:
+            repo.save_equipment(replace(saved_ring, lifecycle_status=forbidden_status))
+        assert exc_lc.value.code == "LIFECYCLE_CONSUMPTION_REQUIRES_FEEDBACK"
+
+    still_alive = repo.get_equipment(saved_ring.equipment_id)
+    l1_still = repo.get_loadout("L1")
+    assert still_alive is not None and still_alive.lifecycle_status == LifecycleStatus.IN_INVENTORY
+    assert l1_still is not None and len(l1_still.slots) == 1
+
+    # 2) Quote/preview-affecting edit with stale revision_id must mint a NEW revision & stale quote
+    edited = repo.save_equipment(
+        replace(
+            saved_ring,
+            tuned_count=1,
+            affixes=(
+                EquipmentAffix(AffixPositionKind.INITIAL, 0, "min_phys_atk", 50.0),
+                EquipmentAffix(AffixPositionKind.TUNED, 1, "max_phys_atk", 130.0),
+            ),
+        ),
+        revision_reason="MANUAL_EDIT_TUNE",
+    )
+    assert edited.revision_id != saved_ring.revision_id
+    assert edited.in_game_preview_pool is None
+    revs = repo.list_equipment_revisions(saved_ring.equipment_id)
+    assert len(revs) == 2
+    assert revs[-1].previous_revision_id == saved_ring.revision_id
+    assert (
+        repo.find_applicable_cost_quote(
+            character_id=char_id,
+            equipment=edited,
+            server="CN",
+            game_version="2.9.5B",
+            operation_type=FeedbackActionType.TUNE_NEXT_SLOT,
+            target_slot_index=1,
+        )
+        is None
+    )

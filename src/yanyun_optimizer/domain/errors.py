@@ -124,3 +124,15 @@ class QuoteBindingError(DomainError):
 
 class BackupRestoreAcknowledgementError(DomainError):
     """Raised when restoring a backup without acknowledge_local_only=True."""
+
+
+class CrossCharacterOwnershipError(DomainError):
+    """Raised when an operation attempts to access or overwrite another character's entity."""
+
+
+class EquipmentStateConflictError(DomainError):
+    """Raised when delayed/stale feedback conflicts with newer confirmed equipment state."""
+
+
+class IdempotencyConflictError(DomainError):
+    """Raised when an idempotency_key is reused by another character or different operation."""

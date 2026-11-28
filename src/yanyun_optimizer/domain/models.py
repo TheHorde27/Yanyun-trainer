@@ -322,6 +322,7 @@ class EquipmentMutation:
     """Explicit state update applied to a target equipment inside a feedback transaction."""
 
     equipment_id: str
+    expected_equipment_revision_id: str | None = None
     new_affixes: tuple[EquipmentAffix, ...] | None = None
     tuned_count: int | None = None
     is_fully_tuned: bool | None = None

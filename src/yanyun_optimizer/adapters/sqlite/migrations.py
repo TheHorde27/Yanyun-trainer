@@ -244,10 +244,12 @@ CREATE TABLE IF NOT EXISTS decision_plans (
 CREATE TABLE IF NOT EXISTS action_feedbacks (
     feedback_id TEXT PRIMARY KEY,
     idempotency_key TEXT NOT NULL UNIQUE,
+    request_fingerprint TEXT NOT NULL DEFAULT '',
     character_id TEXT NOT NULL,
     action_type TEXT NOT NULL,
     attribution_mode TEXT NOT NULL,
     target_session_id TEXT,
+    target_equipment_id TEXT,
     plan_id TEXT,
     notes TEXT NOT NULL DEFAULT '',
     occurred_at TEXT NOT NULL,
