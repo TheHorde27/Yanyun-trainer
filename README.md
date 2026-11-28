@@ -2,7 +2,7 @@
 
 > 面向《燕云十六声》玩家的 Local-first 开源全流派装备资产管理与资源约束优化平台。
 
-**当前状态**：`Phase 0 第二版修订完成（待外部复审）` — 已完成需求分析、官方公告与机制核查、开源源码/许可证逐项抽查、领域与算法规格修订；**尚未进入业务代码实现、依赖安装或远程推送**。
+**当前状态**：`Phase 0 第三版修订完成（待外部复审）` — 已完成需求分析、官方公告与机制核查、开源源码/许可证逐项抽查、领域模型与算法规格（含转律历史完整性、单步成本/基准门禁、持久化本轮预算与作用域受限硬止损）三轮修订；**尚未进入业务代码实现、依赖安装、Git 提交或远程推送**。
 
 ## 项目目标
 
@@ -16,23 +16,24 @@
 - ❌ 孤立的单件固定词条评分器或单纯的 OCR 截图工具；
 - ❌ 必须依赖大模型 API Key 的 AI Agent（AI 仅为后续可选只读增强层）。
 
-## 文档导航（Phase 0 v2 交付物）
+## 文档导航（Phase 0 v3 交付物）
 
 | 模块 | 文档 | 核心内容 |
 | :--- | :--- | :--- |
 | 研发规范 | [AGENTS.md](./AGENTS.md) | 安全红线、SDD 流程、架构隔离与开源合规守则 |
-| **复审报告** | [docs/04-planning/phase0-v2-review-report.md](./docs/04-planning/phase0-v2-review-report.md) | **Phase 0 第二版复审摘要：5 项审核发现、修订位置、验收用例、自检结果与剩余证据缺口** |
-| 产品需求 | [docs/01-product/prd.md](./docs/01-product/prd.md) | 产品目标、16 类场景、FR-001~FR-012、统一保护契约与 MVP 收敛口径 |
-| 信息架构 | [docs/01-product/ia-and-user-flows.md](./docs/01-product/ia-and-user-flows.md) | 桌面/副屏视图、完整闭环、转律资格提示与保护资产反馈二次确认流程 |
+| **v3 复审报告** | [docs/04-planning/phase0-v3-review-report.md](./docs/04-planning/phase0-v3-review-report.md) | **Phase 0 第三版复审摘要：4 项深化修订、改动位置、验收编号（`AC-001`~`AC-050`）、自检结果与待采集真实数据** |
+| v2 复审报告（历史） | [docs/04-planning/phase0-v2-review-report.md](./docs/04-planning/phase0-v2-review-report.md) | Phase 0 第二版复审历史记录（保留未改） |
+| 产品需求 | [docs/01-product/prd.md](./docs/01-product/prd.md) | 产品目标、16 类场景、FR-001~FR-012、统一保护契约、持久化预算与数据门禁 |
+| 信息架构 | [docs/01-product/ia-and-user-flows.md](./docs/01-product/ia-and-user-flows.md) | 桌面/副屏视图、渐进极速建账/真实闭环、转律/成本/预算会话与保护反馈交互 |
 | 全流派调研 | [docs/02-research/martial-paths-matrix.md](./docs/02-research/martial-paths-matrix.md) | 国服 115 阶 12 大正式流派矩阵、外服锚点边界与横刀+会意双代表闭环定位 |
 | 游戏机制 | [docs/02-research/game-mechanics-report.md](./docs/02-research/game-mechanics-report.md) | 4 篇官方公告核验的转律三操作、已解锁套装免费切换、传律石重置与伤害数学机制 |
-| 证据登记 | [docs/02-research/rules-evidence-registry.md](./docs/02-research/rules-evidence-registry.md) | 可定位规则证据账本、缺失参数三分边界与最小玩家实测采样清单 |
+| 证据登记 | [docs/02-research/rules-evidence-registry.md](./docs/02-research/rules-evidence-registry.md) | 可定位规则证据账本、缺失参数/成本/基准能力分级与最小玩家实测采样清单 |
 | 开源审计 | [docs/02-research/oss-audit-and-reuse.md](./docs/02-research/oss-audit-and-reuse.md) | 拟复用模块固定 SHA/路径/数据源抽查表、功能复用矩阵与 MIT 合规审计 |
 | 系统架构 | [docs/03-architecture/system-architecture.md](./docs/03-architecture/system-architecture.md) | Local-first 模块化单体、技术栈、规则扩展体系与 Windows 分发方案 |
-| 领域与存储 | [docs/03-architecture/domain-model-and-persistence.md](./docs/03-architecture/domain-model-and-persistence.md) | 唯一装备实体、`origin_tier`/已解锁套装建模、8 条统一素材契约与 SQLite 持久化 |
-| 计算与优化 | [docs/03-architecture/calculation-and-optimization.md](./docs/03-architecture/calculation-and-optimization.md) | 完整状态转移重算、全空间配装搜索、确定性排序/`HOLD` 口径与可证明止损上界 |
-| MVP 规格 | [docs/04-planning/mvp-spec-and-acceptance.md](./docs/04-planning/mvp-spec-and-acceptance.md) | 横刀+会意双代表同契约闭环规格与 44 项自动化验收标准（含 `synthetic` 隔离约定） |
-| 实施路线 | [docs/04-planning/roadmap-and-tasks.md](./docs/04-planning/roadmap-and-tasks.md) | 分阶段开发路线图、前置采样/环境门禁与社区轴独立验证升级机制 |
+| 领域与存储 | [docs/03-architecture/domain-model-and-persistence.md](./docs/03-architecture/domain-model-and-persistence.md) | 唯一装备实体、转律状态/历史完整性、8 条保护契约、单步成本报价与持久化本轮预算会话 |
+| 计算与优化 | [docs/03-architecture/calculation-and-optimization.md](./docs/03-architecture/calculation-and-optimization.md) | 完整状态转移重算、动作最低输入门禁、全空间配装搜索与作用域受限的可证明硬止损 |
+| MVP 规格 | [docs/04-planning/mvp-spec-and-acceptance.md](./docs/04-planning/mvp-spec-and-acceptance.md) | 横刀+会意真实单步验收模板、合成契约对照与 50 项自动化验收标准（`AC-001`~`AC-050`） |
+| 实施路线 | [docs/04-planning/roadmap-and-tasks.md](./docs/04-planning/roadmap-and-tasks.md) | 分阶段开发路线图、前置采样/环境门禁与 `AC-001`~`AC-050` Sprint 映射 |
 | 架构决策 | [docs/05-adr/adr-index.md](./docs/05-adr/adr-index.md) | 关键架构决策记录（ADR-001 ~ ADR-010） |
 
 ## 许可证与免责声明

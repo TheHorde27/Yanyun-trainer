@@ -1,4 +1,4 @@
-# 分阶段开发计划与任务清单（Phase 0 v2 修订版）
+# 分阶段开发计划与任务清单（Phase 0 v3 修订版）
 
 > **开发纪律**：严格遵循 SDD 模式——每个 Phase 结束均须通过自动化测试门禁、提交阶段总结报告并经外部复审确认后，方可进入下一阶段。
 
@@ -8,7 +8,7 @@
 
 ```mermaid
 flowchart LR
-    P0["Phase 0 v2（当前）<br/>调研、需求与架构复审<br/>⛔ 待外部复审批准"] --> P1["Phase 1（MVP）<br/>全流派骨架 + 横刀/会意双代表闭环<br/>（状态转移重算 + 资格/保护门禁 + 被动 OCR）"]
+    P0["Phase 0 v3（当前）<br/>调研、需求与架构复审<br/>⛔ 待外部复审批准"] --> P1["Phase 1（MVP）<br/>全流派骨架 + 横刀/会意双代表闭环<br/>（状态转移重算 + 资格/成本/基准/预算/保护门禁 + 被动 OCR）"]
     P1 --> P2["Phase 2（证据补齐与分发）<br/>其余流派独立校准 + 社区轴本地导入（需独立验证升 Tier 1）<br/>+ 面板/材料 OCR + Windows 单包分发"]
     P2 --> P3["Phase 3（生态与可选扩展）<br/>决策复盘看板 + 国际化 + 可选只读 AI/MCP"]
 ```
@@ -18,18 +18,18 @@ flowchart LR
 ## Phase 1：MVP 首个可验收闭环（4 个 Sprint）
 
 ### 进入 Phase 1 前置门禁
-1. 外部复审批准 Phase 0 第二版全部修订文档与 ADR；
+1. 外部复审批准 Phase 0 第三版全部修订文档与 ADR；
 2. 本地配置 Python 3.12 环境（推荐由用户批准安装 `uv` 托管 Python 3.12，规避本机 Python 3.15.0 缺少 ONNX/RapidOCR Wheel 风险）；
-3. 明确区分两类测试数据启动节奏：工程契约与算法验证立即使用 `tests/fixtures/synthetic/`（显式标 `synthetic`），生产规则 115 阶精确数值随 [rules-evidence-registry.md](../02-research/rules-evidence-registry.md) 第 4 节「最小玩家实测采样清单」逐步补齐，未采集前严格执行缺失参数降级与暂停付费推荐策略。
+3. 明确区分两类验收测试启动节奏：**合成契约与算法验证**使用 `tests/fixtures/synthetic/`（显式标 `synthetic`，严禁冒充游戏数值证据）；**横刀与会意真实单步闭环验收**严格按 [mvp-spec-and-acceptance.md](./mvp-spec-and-acceptance.md) 第 4 节模板与 [rules-evidence-registry.md](../02-research/rules-evidence-registry.md) 第 4 节采样清单采集真实游戏数据，真实数据缺失前标为 `PENDING_REAL_DATA_CAPTURE`，并严格执行成本/基准/规则缺失暂停付费推荐策略。
 
 ### Sprint 拆分与验收映射
 
 | 迭代 | 模块 | 核心交付物 | 对应自动化验收门禁 |
 | :--- | :--- | :--- | :--- |
 | **Sprint 1.1** | 工程骨架、规则 Schema 与合规声明 | • 初始化 Python 3.12 (`pyproject.toml`, `ruff`, `mypy`, `pytest`) + React/Vite/TS 前端骨架<br>• 建立 `rules/schema/`（强制 `_meta`、`rule_id`、验证状态、独立数据源溯源）与 `tests/fixtures/synthetic/` 物理隔离<br>• 落地全 12 流派数据驱动骨架 + 官方已验证规则（`RULE-001~005, 007~009c, 014, 021`）<br>• 建立 `LICENSE`（MIT）与 `THIRD_PARTY_NOTICES.md` | `AC-039`, `AC-043` |
-| **Sprint 1.2** | 领域模型、保护契约与 SQLite 持久化 | • 唯一装备实体（含 `origin_tier`、`unlocked_set_ids`、转律历史与冷却时间）、槽位级 `selected_set_id`、8 条统一素材资格契约<br>• SQLite WAL 仓储、迁移脚本与迁移前快照、JSON 备份恢复<br>• 幂等反馈事务（`idempotency_key` + 受保护装备已消耗二次强确认如实记账）与 `state_version` 失效机制 | `AC-001~003`, `AC-020`, `AC-024~029`, `AC-041` |
-| **Sprint 1.3** | 计算内核、全空间配装搜索与状态转移规划器 | • 防重算底子反推/差量聚合 + MIT 移植确定性伤害数学核 + 分级评估与缺失参数门禁<br>• 转律三操作资格、冷却、排除池与空池判定器<br>• 配装组合搜索（小规模全空间精确穷举含 `2+1+1`/散件/免费换套/防双枪复用 + 严格前提帕累托剪枝 + 标 `APPROXIMATE` 束搜索）<br>• 完整状态转移规划器（废除线性背包加和、单步随机承诺 + 条件分支、确定性 Tie-breaker、`HOLD` 口径、经验情景 vs 可证明止损上界） | `AC-009`, `AC-011~023`, `AC-030~038`, `AC-040` |
-| **Sprint 1.4** | 被动 OCR、Web API 与桌面/副屏 UI 闭环 | • 本地 RapidOCR 适配器（融合 MIT 斜拍 DP 配对与保守纠错思路；独立加载 Apache-2.0 模型与原创词库；零模拟输入）+ 软指纹消歧<br>• FastAPI 本机接口与 React/Tailwind 桌面/副屏 UI（含极速开箱模式、14 要素决策卡片、转律暂停核对提示、受保护消耗二次确认）<br>• 跑通横刀样例（`裂石·钧`）+ 会意样例（`鸣金·影/虹`）同契约完整闭环 + `start.bat` | `AC-004~008`, `AC-010`, `AC-042`, `AC-044` → **提交 Phase 1 审核报告** |
+| **Sprint 1.2** | 领域模型、保护契约、预算会话与 SQLite 持久化 | • 唯一装备实体（含 `origin_tier`、`unlocked_set_ids`、`transmute_status`/`transmute_history_completeness`/`cooldown_evidence`/`in_game_preview_pool`）、槽位级 `selected_set_id`、8 条统一素材资格契约<br>• 持久化 `CultivationSession` / `SessionBudgetCap`（库存/保留量/本轮余额三分离）与 `ActionCostQuote`<br>• SQLite WAL 仓储、迁移脚本与迁移前快照、JSON 备份恢复<br>• 单一幂等反馈事务（`idempotency_key` 同步更新装备、库存、本轮累计实耗与超额记账 + 受保护装备已消耗二次强确认）与 `state_version` 失效机制 | `AC-001~003`, `AC-020`, `AC-024~029`, `AC-041`, `AC-049`（持久化与幂等记账） |
+| **Sprint 1.3** | 计算内核、全空间配装搜索、数据门禁与状态转移规划器 | • 防重算底子反推 / `PARTIAL_BASELINE` / `DELTA_ONLY` 最小基准边界 + MIT 移植确定性伤害数学核 + 分级评估与缺失成本/基准/参数门禁<br>• 转律三操作资格、历史完整性、冷却证据、排除池、空池与恢复边界判定器<br>• 配装组合搜索（小规模全空间精确穷举含 `2+1+1`/散件/免费换套/防双枪复用 + 严格前提帕累托剪枝 + 标 `APPROXIMATE` 束搜索）<br>• 完整状态转移规划器（读取 `ACTIVE` 会话剩余预算、单步随机承诺 + 条件分支、确定性 Tie-breaker、`HOLD` 口径、作用域受限的可证明硬止损含双反例） | `AC-009`, `AC-011~023`, `AC-030~038`, `AC-040`, `AC-045~050` |
+| **Sprint 1.4** | 被动 OCR、Web API 与桌面/副屏 UI 闭环 | • 本地 RapidOCR 适配器（融合 MIT 斜拍 DP 配对与保守纠错思路；独立加载 Apache-2.0 模型与原创词库；零模拟输入；`[转]` 识别不误设历史完整）+ 软指纹消歧<br>• FastAPI 本机接口（含预算会话与单步报价接口）与 React/Tailwind 桌面/副屏 UI（极速建账/真实闭环分层引导、14 要素决策卡片、转律/成本/基准暂停提示、本轮预算面板、受保护消耗二次确认）<br>• 跑通横刀（`裂石·钧`）+ 会意（`鸣金·影/虹`）合成契约 E2E（及采集真实样本后的真实闭环验收）+ `start.bat` | `AC-004~008`, `AC-010`, `AC-042`, `AC-044` → **提交 Phase 1 审核报告** |
 
 ---
 

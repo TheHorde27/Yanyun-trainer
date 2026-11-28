@@ -1,6 +1,6 @@
-# 核心领域模型与数据持久化设计（Phase 0 v2 修订版）
+# 核心领域模型与数据持久化设计（Phase 0 v3 修订版）
 
-> **设计核心**：准确维护唯一装备实体、原始等阶与转律历史、已解锁套装集合与配装级选用套装、正交保护状态与统一素材资格契约、防重算角色底子以及幂等操作流水。
+> **设计核心**：准确维护唯一装备实体、原始等阶与转律状态/历史完整性、已解锁套装集合与配装级选用套装、正交保护状态与统一素材资格契约、防重算角色底子、持久化本轮培养预算会话、单步成本报价溯源以及幂等操作流水。
 
 ---
 
@@ -11,10 +11,15 @@ erDiagram
     CHARACTER ||--o{ LOADOUT : owns
     CHARACTER ||--o{ EQUIPMENT : owns
     CHARACTER ||--o{ RESOURCE_BALANCE : holds
+    CHARACTER ||--o{ CULTIVATION_SESSION : runs
     CHARACTER ||--o{ CULTIVATION_GOAL : sets
     CHARACTER ||--o{ AUDIT_EVENT : records
     CHARACTER ||--o{ BASE_STAT_SNAPSHOT : captures
     CHARACTER ||--o{ DECISION_PLAN : generates
+
+    CULTIVATION_SESSION ||--o{ SESSION_BUDGET_CAP : allocates
+    CULTIVATION_SESSION ||--o{ DECISION_PLAN : scopes
+    CULTIVATION_SESSION ||--o{ ACTION_FEEDBACK : tracks
 
     LOADOUT ||--o{ LOADOUT_SLOT : references
     EQUIPMENT ||--o{ LOADOUT_SLOT : "referenced_by (0..N, with selected_set_id)"
@@ -50,14 +55,24 @@ erDiagram
 - **词条集合（`EquipmentAffix`）**：
   - `position_kind`：`BASE_STAT` / `INITIAL`（最多 1 条）/ `TUNED`（槽位 1~4）/ `DINGYIN`（最多 1 条，区分普通定音与止戈定音）。
   - `stat_id`、`value`、`unit`、`is_transmuted`、`is_recommended`。
-- **转律与冷却状态（对齐 `RULE-009a/b/c` 与 `RULE-014`）**：
+- **转律状态、历史完整性与冷却溯源（对齐 `RULE-009a/b/c` 与 `RULE-014`，v3 严格区分“确认从未转律”与“历史未录全”）**：
   - `tuned_count`（0~4）、`is_fully_tuned: bool`。
-  - `transmuted_slot_index: int | None`（已转律的副词条槽位索引；`None` 表示尚未首次转律）。
+  - **`transmute_status`**（必选三态枚举，严禁仅凭 `transmute_history == []` 推断从未转律！）：
+    - `CONFIRMED_NEVER_TRANSMUTED`：用户显式确认该装备从未转律（或尚未解锁任何调律词条且确认无转律记录）；仅此状态允许进入 `FIRST_TRANSMUTE` 资格判定；
+    - `TRANSMUTED`：已确认转律过（包括 OCR 识别到词条带 `[转]` 标记、用户勾选已转律、或本地存在转律历史）；
+    - `UNKNOWN`：快录、截图未清晰拍到标记或老装备初录时未确认转律状态。
+  - **`transmute_history_completeness`**（历史完整性枚举）：
+    - `NOT_APPLICABLE`（仅当 `transmute_status == CONFIRMED_NEVER_TRANSMUTED`）；
+    - `COMPLETE`（用户确认当前装备的全部历史转出词条已完整录全，或全程由本系统连续跟踪记录）；
+    - `PARTIAL_OR_UNKNOWN`（快录、截图导入或老装备补录默认态：`transmute_history == []` **仅代表本地无条目，绝不能证明从未转律或历史完整**）。
+  - **`transmuted_slot_index: int | None`**：当前承载 `[转]` 标记的副词条槽位索引（1~4）；当 `transmute_status == TRANSMUTED` 但截图未指明槽位时可为 `None`（需核对）。
   - **`transmute_history: list[TransmuteRecord]`**：按时间记录每次首次转律/转律修正/承音后转律的操作类型、所选词库、转出词条、保留与否、执行时间戳。
-  - **`historical_transmuted_stats: set[str]`**：已转出过的历史词条集合（**转律修正排除规则依赖此集合**）。
+  - **`historical_transmuted_stats: set[str]`**：本地已登记的历史转出词条集合（仅当 `transmute_history_completeness == COMPLETE` 时可直接用于完整扣除候选池）。
+  - **`in_game_preview_pool: PreviewPoolSnapshot | None`**：玩家直接核对游戏内「转律结果预览」后录入的当前有效候选词条清单（绑定 `captured_at`、`equipment_revision_id` 与所选词库）；装备词条修订变化后自动失效。
   - **`historical_transmute_vault: list[VaultStatEntry]`**：初始等阶 ≥ 110 阶装备的「历史转律储存库」（未启用词条同词条留更高数值，供后续切换）。
-  - `last_transmute_at: datetime | None`（用于校验转律修正冷却期：CN ≥ 2.8.5 为 3 天）。
-  - `last_reset_at: datetime | None`（用于校验调律重置冷却期：CN ≥ 2.8.5 为 3 天）、`reset_count: int`。
+  - **`last_transmute_at: datetime | None` 与 `cooldown_evidence`**：
+    - `cooldown_evidence` 三态枚举：`KNOWN_TIMESTAMP`（存在精确 `last_transmute_at`，按版本冷却期如 3 天自动计算）｜`USER_CONFIRMED_READY`（玩家核对游戏内界面确认当前无冷却，附 `cooldown_confirmed_at`，仅在未发生新转律操作前有效）｜`UNKNOWN`（老装备补录或 OCR 见 `[转]` 且未录时间时的默认态，**严禁默认冷却已结束！**）。
+  - `last_reset_at: datetime | None`（同口径附 `reset_cooldown_evidence`，用于校验调律重置冷却期：CN ≥ 2.8.5 为 3 天）、`reset_count: int`。
   - `dingyin_reforge_count: int`。
 
 ### 2.3 多配装引用与槽位级套装选用（`Loadout` & `LoadoutSlot`）
@@ -104,18 +119,49 @@ erDiagram
 
 ---
 
-## 4. 角色底子快照、资源余额与幂等事务
+## 4. 角色底子快照、单步成本报价、持久化本轮预算与幂等事务
 
-- **防重复计算双模式（`BaseStatSnapshot`）**：
-  - `DERIVED_BASE`：导入角色总面板并绑定当时穿戴配装快照（含各槽 `selected_set_id`），反推 `base_panel = observed_panel − gear − static_inner_ways − static_set_2pc`；若出现负残差或显著异常立即拦截。
-  - `DELTA_ONLY`：无底子快照或残差不可解释时自动降级为换装差量模式，并显式告知绝对面板仅供参考。
-- **资源余额与素材独占（`ResourceBalance` & `ActionFeedback`）**：
-  - `ResourceBalance` 记录 `(character_id, resource_code, tier_scope, quantity, safety_floor)`，新增明确区分 `chuanlv_stone`（传律石，用于承音传律与调律重置）与 `transmute_stone`（转律石，用于首次转律与转律修正）。
-  - 所有反馈写入强制携带 `idempotency_key`（SQLite `UNIQUE` 约束），单一 `BEGIN IMMEDIATE` WAL 事务内完成：幂等检查 → 更新装备/摘除已消耗引用 → 扣减实际消耗资源 → 写 `equipment_revisions` 与 `audit_events` → `characters.state_version += 1`。
+### 4.1 防重复计算与基准输入分级（`BaseStatSnapshot`）
+- **`DERIVED_BASE`（完整基准模式）**：导入角色完整总面板并绑定当时穿戴配装快照（含各槽 `selected_set_id`），反推 `base_panel = observed_panel − gear − static_inner_ways − static_set_2pc`；若出现负残差或显著异常立即拦截。
+- **`PARTIAL_BASELINE`（局部基准模式）**：玩家未导全总面板，但从游戏内「角色详情」录入了关键实测基准（如当前最终生效精准/会心/会意概率与外功区间），仅解锁被已录入基准覆盖的上限/溢出判断，其余维度显式标待核对。
+- **`DELTA_ONLY`（无基准面板差量模式）**：仅有当前穿戴配装与候选装备（最低输入），缺失基准面板时**仅输出可确定的属性差量、套装变化与资产保护状态**；凡涉及有效精准 100% 上限、会心/会意上限、百暴挤占、净穿透分段或绝对边际收益的判断，必须返回 `pending_verification_reasons` 并暂停受影响的付费建议。
+
+### 4.2 单步操作成本报价溯源（`ActionCostQuote`）
+回答「花多少」必须绑定可追踪的成本来源，且与 `(server, game_version, current_tier, rarity, slot_type, target_slot_index, operation_type)` 严格匹配：
+- `VERIFIED_RULE_TABLE`：来自 `rules/` 中对应 `rule_id` 已验证（`OFFICIAL` / `REPRODUCIBLE_TEST`）的精确材料表；
+- `PLAYER_CONFIRMED_QUOTE`：在 115 阶等精确材料表尚未补齐时，允许玩家录入从游戏内界面直接确认的**本次实际报价**，记录 `source = "PLAYER_CONFIRMED_IN_GAME_QUOTE"`、适用范围 `(server, game_version, current_tier, rarity, slot_type, target_slot_index, operation_type)` 与 `captured_at`，绝不伪装成已验证全局规则，也不跨版本/跨等阶/跨品质/跨槽位静默复用；
+- 若上述两类来源均缺失或不匹配，成本判定为 `COST_UNKNOWN`，暂停对应付费动作建议。
+
+### 4.3 三维资源口径与持久化本轮培养会话（`ResourceBalance` & `CultivationSession`）
+系统严格区分以下三个独立概念，绝不混用：
+1. **资源库存（`ResourceBalance.quantity`）**：角色当前真实持有的材料总量；
+2. **最低保留量（`ResourceBalance.safety_floor`）**：角色全局保护线，规划器严禁动用；
+3. **本轮培养预算会话（`CultivationSession` & `SessionBudgetCap`）**：
+   - **归属与持久化**：隶属 `character_id`（可关联培养目标与风险偏好），持久化于本地 SQLite，同一角色同时至多存在 1 个 `ACTIVE` 会话。
+   - **核心账目字段（按 `(session_id, resource_code, tier_scope)` 记录）**：
+     - `initial_budget`（本轮初始额度）；
+     - `spent_in_session`（本轮累计实际支出，初始 `0`）；
+     - `remaining_budget = max(0, initial_budget - spent_in_session)`（本轮剩余额度）；
+     - `overspent_amount = max(0, spent_in_session - initial_budget)`（若玩家实际支出超出本轮额度，如实保留超支差额）。
+   - **单步规划有效可用上限**：对任意受控资源 $r$，规划可用额度恒为
+     $$\text{effective\_available}(r) = \min\big(\max(0, \text{quantity}(r) - \text{safety\_floor}(r)),\; \text{remaining\_budget}(r)\big)$$
+   - **跨反馈/刷新/重启持久化与结束条件**：反馈重算、页面刷新、应用重启以及重新生成规划（`POST /plan`）**必须继续读取当前 `ACTIVE` 会话的 `remaining_budget`**，**单纯重规划绝不恢复 `initial_budget`**！仅当玩家显式执行「调整本轮预算」（记录审计事件，保留 `spent_in_session` 并重算剩余额度）或「结束当前轮并开启新一轮会话」（原会话置 `CLOSED` 留档，新会话以新 `initial_budget` 与 `spent_in_session = 0` 启动）时，额度才发生变化。
+   - 明确区分 `chuanlv_stone`（传律石，用于承音传律与调律重置）与 `transmute_stone`（转律石，用于首次转律与转律修正）。
+
+### 4.4 单一幂等反馈事务与偏离/超额记账
+- 所有实际操作反馈强制携带 `idempotency_key`（SQLite `UNIQUE` 约束），并在**单一 `BEGIN IMMEDIATE` WAL 事务**内原子执行：
+  1. 幂等查重：若 `idempotency_key` 已提交，直接返回原回执，库存、`spent_in_session`、装备修订与流水均不重复写入；
+  2. 更新装备状态（含玩家偏离建议改养其他装备、或二次强确认 `force_record_protected_consumption=true` 后如实记录受保护装备消耗并摘除配装引用）；
+  3. 按游戏内真实消耗扣减 `resource_balances.quantity`（若本地库存登记偏低导致余额不足，返回需先校对真实库存的警示，绝不静默写成负库存）；
+  4. **同步累加当前 `ACTIVE` 会话的 `session_budget_caps.spent_in_session += actual_spent`**（无论玩家按建议操作还是偏离建议自选操作，均如实记入本轮支出）；若 `spent_in_session > initial_budget`，**如实记账**（`remaining_budget = 0`、`overspent_amount = spent_in_session - initial_budget`），输出超额提示，并在后续重算中**立即停止推荐继续消耗该材料**；
+  5. 写入 `equipment_revisions` 与 `audit_events`，并递增 `characters.state_version += 1`（自动将旧 `DecisionPlan` 标为 `STALE`）。
 
 ---
 
 ## 5. SQLite 持久化与恢复设计
 
-- 单文件本地 SQLite（开启 `WAL` 与 `PRAGMA foreign_keys = ON`），核心表新增 `equipment_transmute_history` 与 `equipments.origin_tier` / `unlocked_set_ids_json` / `last_transmute_at` / `last_reset_at` 列，及 `loadout_slots.selected_set_id` 列与 `UNIQUE(loadout_id, equipment_id)` 约束。
-- 迁移前自动生成 `backups/pre_migration_vX.db`；支持全量逻辑 JSON 导出与 `sqlite3.Connection.backup()` 热备份；恢复前强制校验 `acknowledge_local_only=true` 并提示无法撤销游戏内已发生操作。
+- 单文件本地 SQLite（开启 `WAL` 与 `PRAGMA foreign_keys = ON`），核心表包含：
+  - `equipments` 新增 `origin_tier`、`unlocked_set_ids_json`、`transmute_status`、`transmute_history_completeness`、`transmuted_slot_index`、`in_game_preview_pool_json`、`last_transmute_at`、`cooldown_evidence`、`last_reset_at`、`reset_cooldown_evidence` 列；
+  - `loadout_slots` 含 `selected_set_id` 列与 `UNIQUE(loadout_id, equipment_id)` 约束；
+  - 新增 `equipment_transmute_history`、`cultivation_sessions`、`session_budget_caps`、`action_cost_quotes` 表。
+- 迁移前自动生成 `backups/pre_migration_vX.db`；支持全量逻辑 JSON 导出（含当前活跃预算会话与实耗流水）与 `sqlite3.Connection.backup()` 热备份；恢复前强制校验 `acknowledge_local_only=true` 并提示无法撤销游戏内已发生操作。
