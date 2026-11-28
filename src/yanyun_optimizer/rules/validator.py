@@ -22,6 +22,11 @@ SCHEMA_BY_FILENAME: dict[str, str] = {
     "martial-paths.json": "martial-paths.schema.json",
 }
 
+REQUIRED_VERSION_FILES: tuple[str, ...] = (
+    "core-mechanics.json",
+    "martial-paths.json",
+)
+
 FORBIDDEN_UPSTREAM_HOSTS: tuple[str, ...] = (
     "wanda1416/lvjiang",
     "yysls.leoq7.com",
@@ -260,6 +265,68 @@ def _walk_meta_and_pending_checks(
     return issues
 
 
+def _validate_directory_alignment(
+    doc: Mapping[str, Any],
+    *,
+    schema_name: str,
+    file_label: str,
+    expected_server: str | None,
+    expected_game_version: str | None,
+) -> list[ValidationIssue]:
+    """Ensure directory server/version segments match document root metadata."""
+    issues: list[ValidationIssue] = []
+    if schema_name == "rule-registry.schema.json":
+        if expected_server is not None:
+            declared_server = str(doc.get("server", "")).upper()
+            if declared_server != expected_server.upper():
+                issues.append(
+                    ValidationIssue(
+                        file_path=file_label,
+                        json_path="$.server",
+                        code="DIRECTORY_METADATA_MISMATCH",
+                        message=(
+                            f"Directory server '{expected_server.upper()}' does not match "
+                            f"root server '{doc.get('server')}'."
+                        ),
+                    )
+                )
+        return issues
+
+    meta = doc.get("_meta")
+    if not isinstance(meta, Mapping):
+        return issues
+
+    if expected_server is not None:
+        declared_server = str(meta.get("server", "")).upper()
+        if declared_server != expected_server.upper():
+            issues.append(
+                ValidationIssue(
+                    file_path=file_label,
+                    json_path="$._meta.server",
+                    code="DIRECTORY_METADATA_MISMATCH",
+                    message=(
+                        f"Directory server '{expected_server.upper()}' does not match "
+                        f"root _meta.server '{meta.get('server')}'."
+                    ),
+                )
+            )
+    if expected_game_version is not None:
+        declared_version = str(meta.get("game_version", ""))
+        if declared_version != expected_game_version:
+            issues.append(
+                ValidationIssue(
+                    file_path=file_label,
+                    json_path="$._meta.game_version",
+                    code="DIRECTORY_METADATA_MISMATCH",
+                    message=(
+                        f"Directory version '{expected_game_version}' does not match "
+                        f"root _meta.game_version '{declared_version}'."
+                    ),
+                )
+            )
+    return issues
+
+
 def _validate_registry_semantics(doc: Mapping[str, Any], file_label: str) -> list[ValidationIssue]:
     issues: list[ValidationIssue] = []
     seen_ids: set[str] = set()
@@ -299,18 +366,26 @@ def _validate_martial_paths_semantics(
     doc: Mapping[str, Any], file_label: str
 ) -> list[ValidationIssue]:
     issues: list[ValidationIssue] = []
+    raw_families = doc.get("attribute_families")
+    raw_weapons = doc.get("weapon_subtypes")
+    raw_arts = doc.get("martial_arts")
+    raw_paths = doc.get("official_paths")
+    if not (
+        isinstance(raw_families, list)
+        and isinstance(raw_weapons, list)
+        and isinstance(raw_arts, list)
+        and isinstance(raw_paths, list)
+    ):
+        return issues
+
     families = {
-        str(f["id"]): f
-        for f in doc.get("attribute_families", [])
-        if isinstance(f, Mapping) and "id" in f
+        str(f["id"]): f for f in raw_families if isinstance(f, Mapping) and "id" in f
     }
     weapons = {
-        str(w["id"]): w
-        for w in doc.get("weapon_subtypes", [])
-        if isinstance(w, Mapping) and "id" in w
+        str(w["id"]): w for w in raw_weapons if isinstance(w, Mapping) and "id" in w
     }
     arts: dict[str, Mapping[str, Any]] = {}
-    for idx, art in enumerate(doc.get("martial_arts", [])):
+    for idx, art in enumerate(raw_arts):
         if not isinstance(art, Mapping):
             continue
         art_id = str(art.get("id", ""))
@@ -344,7 +419,7 @@ def _validate_martial_paths_semantics(
             )
 
     seen_paths: set[str] = set()
-    for idx, path_entry in enumerate(doc.get("official_paths", [])):
+    for idx, path_entry in enumerate(raw_paths):
         if not isinstance(path_entry, Mapping):
             continue
         p_path = f"$.official_paths.{idx}"
@@ -436,15 +511,22 @@ def validate_build_config(
 ) -> list[ValidationIssue]:
     """Validate an official or custom dual martial-art build config against the catalog."""
     issues: list[ValidationIssue] = []
-    arts = {
-        str(art["id"]): art
-        for art in martial_paths_doc.get("martial_arts", [])
-        if isinstance(art, Mapping) and "id" in art
-    }
+    raw_arts = martial_paths_doc.get("martial_arts")
+    raw_paths = martial_paths_doc.get("official_paths")
+    if not (isinstance(raw_arts, list) and isinstance(raw_paths, list)):
+        issues.append(
+            ValidationIssue(
+                file_path=file_path,
+                json_path="$._meta",
+                code="INVALID_MARTIAL_PATHS_CATALOG",
+                message="Provided martial-paths catalog does not have valid list structures.",
+            )
+        )
+        return issues
+
+    arts = {str(art["id"]): art for art in raw_arts if isinstance(art, Mapping) and "id" in art}
     official_paths = {
-        str(p["id"]): p
-        for p in martial_paths_doc.get("official_paths", [])
-        if isinstance(p, Mapping) and "id" in p
+        str(p["id"]): p for p in raw_paths if isinstance(p, Mapping) and "id" in p
     }
 
     mode = str(doc.get("mode", ""))
@@ -583,6 +665,68 @@ def validate_build_config(
     return issues
 
 
+def _select_catalog_for_build(
+    doc: Mapping[str, Any],
+    *,
+    file_label: str,
+    martial_paths_doc: Mapping[str, Any] | None,
+    martial_paths_catalogs: Mapping[tuple[str, str], Mapping[str, Any]] | None,
+) -> tuple[Mapping[str, Any] | None, ValidationIssue | None]:
+    """Select the exact matching validated martial-paths catalog by (server, game_version)."""
+    meta = doc.get("_meta")
+    if not isinstance(meta, Mapping):
+        return None, ValidationIssue(
+            file_path=file_label,
+            json_path="$._meta",
+            code="MISSING_MARTIAL_PATHS_CATALOG",
+            message="Cannot resolve martial-paths catalog without valid root _meta.",
+        )
+
+    cfg_server = str(meta.get("server", "")).upper()
+    cfg_version = str(meta.get("game_version", ""))
+
+    if martial_paths_catalogs is not None:
+        catalog = martial_paths_catalogs.get((cfg_server, cfg_version))
+        if catalog is None:
+            return None, ValidationIssue(
+                file_path=file_label,
+                json_path="$._meta",
+                code="MISSING_MARTIAL_PATHS_CATALOG",
+                message=(
+                    f"No valid martial-paths.json catalog found for "
+                    f"server='{cfg_server}', game_version='{cfg_version}'."
+                ),
+            )
+        return catalog, None
+
+    if martial_paths_doc is None:
+        return None, ValidationIssue(
+            file_path=file_label,
+            json_path="$._meta",
+            code="MISSING_MARTIAL_PATHS_CATALOG",
+            message=(
+                f"No martial-paths.json catalog available to validate build config for "
+                f"server='{cfg_server}', game_version='{cfg_version}'."
+            ),
+        )
+
+    cat_meta = martial_paths_doc.get("_meta")
+    if isinstance(cat_meta, Mapping):
+        cat_server = str(cat_meta.get("server", "")).upper()
+        cat_version = str(cat_meta.get("game_version", ""))
+        if (cat_server, cat_version) != (cfg_server, cfg_version):
+            return None, ValidationIssue(
+                file_path=file_label,
+                json_path="$._meta",
+                code="MISSING_MARTIAL_PATHS_CATALOG",
+                message=(
+                    f"Build config targets ({cfg_server}, {cfg_version}), but provided catalog "
+                    f"is ({cat_server}, {cat_version})."
+                ),
+            )
+    return martial_paths_doc, None
+
+
 def validate_single_document(
     file_path: Path,
     schema_name: str,
@@ -591,8 +735,15 @@ def validate_single_document(
     allow_synthetic: bool = False,
     registered_rule_ids: set[str] | None = None,
     martial_paths_doc: Mapping[str, Any] | None = None,
+    martial_paths_catalogs: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
+    expected_server: str | None = None,
+    expected_game_version: str | None = None,
+    _preloaded_schemas: tuple[Registry[Any], dict[str, dict[str, Any]]] | None = None,
 ) -> list[ValidationIssue]:
-    """Validate one JSON document against its Draft 2020-12 schema and semantic invariants."""
+    """Validate one JSON document against its Draft 2020-12 schema and semantic invariants.
+
+    Stops structure-dependent semantic checks immediately whenever JSON Schema validation fails.
+    """
     file_label = str(file_path)
     issues: list[ValidationIssue] = []
 
@@ -635,47 +786,169 @@ def validate_single_document(
             )
         )
 
-    schema_dir = rules_root / "schema"
-    registry, schemas = _build_schema_registry(schema_dir)
+    if _preloaded_schemas is not None:
+        registry, schemas = _preloaded_schemas
+    else:
+        registry, schemas = _build_schema_registry(rules_root / "schema")
+
     if schema_name not in schemas:
         issues.append(
             ValidationIssue(
                 file_path=file_label,
                 json_path="$",
                 code="MISSING_SCHEMA",
-                message=f"Schema '{schema_name}' not found in {schema_dir}.",
+                message=f"Schema '{schema_name}' not found in {rules_root / 'schema'}.",
             )
         )
         return issues
 
     validator = Draft202012Validator(schemas[schema_name], registry=registry)
-    for err in sorted(validator.iter_errors(doc), key=lambda e: list(e.absolute_path)):
-        issues.append(
-            ValidationIssue(
-                file_path=file_label,
-                json_path=_format_json_path(err.absolute_path),
-                code="SCHEMA_ERROR",
-                message=err.message,
+    schema_issues: list[ValidationIssue] = [
+        ValidationIssue(
+            file_path=file_label,
+            json_path=_format_json_path(err.absolute_path),
+            code="SCHEMA_ERROR",
+            message=err.message,
+        )
+        for err in sorted(validator.iter_errors(doc), key=lambda e: list(e.absolute_path))
+    ]
+    if schema_issues:
+        issues.extend(schema_issues)
+        return issues
+
+    if not isinstance(doc, Mapping):
+        return issues
+
+    issues.extend(
+        _validate_directory_alignment(
+            doc,
+            schema_name=schema_name,
+            file_label=file_label,
+            expected_server=expected_server,
+            expected_game_version=expected_game_version,
+        )
+    )
+
+    if schema_name == "rule-registry.schema.json":
+        issues.extend(_validate_registry_semantics(doc, file_label))
+    else:
+        issues.extend(
+            _walk_meta_and_pending_checks(
+                doc,
+                file_label=file_label,
+                registered_rule_ids=registered_rule_ids,
+                allow_synthetic=allow_synthetic,
             )
         )
 
-    if isinstance(doc, Mapping):
-        if schema_name == "rule-registry.schema.json":
-            issues.extend(_validate_registry_semantics(doc, file_label))
-        else:
-            issues.extend(
-                _walk_meta_and_pending_checks(
-                    doc,
-                    file_label=file_label,
-                    registered_rule_ids=registered_rule_ids,
-                    allow_synthetic=allow_synthetic,
+    if schema_name == "martial-paths.schema.json":
+        issues.extend(_validate_martial_paths_semantics(doc, file_label))
+
+    if schema_name == "build-config.schema.json":
+        catalog, catalog_issue = _select_catalog_for_build(
+            doc,
+            file_label=file_label,
+            martial_paths_doc=martial_paths_doc,
+            martial_paths_catalogs=martial_paths_catalogs,
+        )
+        if catalog_issue is not None:
+            issues.append(catalog_issue)
+        elif catalog is not None:
+            issues.extend(validate_build_config(doc, catalog, file_label))
+
+    return issues
+
+
+def _extract_expected_location(
+    path: Path, rules_root: Path, schema_name: str
+) -> tuple[str | None, str | None, ValidationIssue | None]:
+    """Derive expected (server, game_version) from production directory layout."""
+    rel = path.relative_to(rules_root)
+    if schema_name == "rule-registry.schema.json":
+        if len(rel.parts) != 2:
+            return None, None, ValidationIssue(
+                file_path=str(path),
+                json_path="$",
+                code="INVALID_RULE_LAYOUT",
+                message="rule-registry.json must be located at rules/<server>/rule-registry.json.",
+            )
+        return rel.parts[0].upper(), None, None
+
+    if len(rel.parts) != 3:
+        return None, None, ValidationIssue(
+            file_path=str(path),
+            json_path="$",
+            code="INVALID_RULE_LAYOUT",
+            message=(
+                f"Versioned rule file '{path.name}' must be located at "
+                "rules/<server>/<game_version>/<filename>."
+            ),
+        )
+    return rel.parts[0].upper(), rel.parts[1], None
+
+
+def _check_rule_pack_completeness(rules_root: Path, schema_dir: Path) -> list[ValidationIssue]:
+    """Verify every server/version rule pack contains all required files."""
+    issues: list[ValidationIssue] = []
+    server_dirs = [
+        d
+        for d in sorted(rules_root.iterdir())
+        if d.is_dir() and d.resolve() != schema_dir.resolve()
+    ]
+    if not server_dirs:
+        issues.append(
+            ValidationIssue(
+                file_path=str(rules_root),
+                json_path="$",
+                code="MISSING_SERVER_RULES_DIR",
+                message="No server rule directories found under rules root.",
+            )
+        )
+        return issues
+
+    for server_dir in server_dirs:
+        server_code = server_dir.name.upper()
+        registry_path = server_dir / "rule-registry.json"
+        if not registry_path.is_file():
+            issues.append(
+                ValidationIssue(
+                    file_path=str(registry_path),
+                    json_path="$",
+                    code="MISSING_REQUIRED_RULE_FILE",
+                    message=(
+                        f"Missing required rule-registry.json for server '{server_code}': "
+                        f"{registry_path}"
+                    ),
                 )
             )
-        if schema_name == "martial-paths.schema.json":
-            issues.extend(_validate_martial_paths_semantics(doc, file_label))
-        if schema_name == "build-config.schema.json" and martial_paths_doc is not None:
-            issues.extend(validate_build_config(doc, martial_paths_doc, file_label))
 
+        version_dirs = [d for d in sorted(server_dir.iterdir()) if d.is_dir()]
+        if not version_dirs:
+            issues.append(
+                ValidationIssue(
+                    file_path=str(server_dir),
+                    json_path="$",
+                    code="MISSING_RULE_VERSION_DIR",
+                    message=f"No versioned rule directories found under server '{server_code}'.",
+                )
+            )
+            continue
+
+        for ver_dir in version_dirs:
+            for required_name in REQUIRED_VERSION_FILES:
+                required_path = ver_dir / required_name
+                if not required_path.is_file():
+                    issues.append(
+                        ValidationIssue(
+                            file_path=str(required_path),
+                            json_path="$",
+                            code="MISSING_REQUIRED_RULE_FILE",
+                            message=(
+                                f"Missing required '{required_name}' for rule pack "
+                                f"({server_code}, {ver_dir.name}): {required_path}"
+                            ),
+                        )
+                    )
     return issues
 
 
@@ -699,88 +972,181 @@ def validate_rules_directory(
         )
         return ValidationReport(checked_files=(), issues=tuple(issues))
 
-    # Load registered rule_ids from all rule-registry.json files first
-    registered_rule_ids: set[str] = set()
-    martial_paths_doc: Mapping[str, Any] | None = None
+    preloaded_schemas = _build_schema_registry(schema_dir)
+
+    # 1. Check required files per server and version pack before/alongside file validation
+    issues.extend(_check_rule_pack_completeness(rules_root, schema_dir))
+
     production_files = sorted(
         p for p in rules_root.rglob("*.json") if schema_dir not in p.parents
     )
 
-    for path in production_files:
-        if path.name == "rule-registry.json":
-            try:
-                reg_doc = load_json_file(path)
-                if isinstance(reg_doc, Mapping) and isinstance(reg_doc.get("rules"), list):
-                    for entry in reg_doc["rules"]:
-                        if isinstance(entry, Mapping) and isinstance(entry.get("rule_id"), str):
-                            registered_rule_ids.add(entry["rule_id"])
-            except json.JSONDecodeError:
-                pass
-        elif path.name == "martial-paths.json":
-            try:
-                mp_doc = load_json_file(path)
-                if isinstance(mp_doc, Mapping):
-                    martial_paths_doc = mp_doc
-            except json.JSONDecodeError:
-                pass
+    registry_files: list[Path] = []
+    catalog_files: list[Path] = []
+    mechanics_files: list[Path] = []
+    prod_build_files: list[Path] = []
+    unknown_files: list[Path] = []
 
-    if not registered_rule_ids:
+    for path in production_files:
+        schema_name = _resolve_schema_name(path)
+        if schema_name == "rule-registry.schema.json":
+            registry_files.append(path)
+        elif schema_name == "martial-paths.schema.json":
+            catalog_files.append(path)
+        elif schema_name == "core-mechanics.schema.json":
+            mechanics_files.append(path)
+        elif schema_name == "build-config.schema.json":
+            prod_build_files.append(path)
+        else:
+            unknown_files.append(path)
+
+    # 2. Validate unknown files (catch smuggled synthetic JSON or stray files)
+    for path in unknown_files:
+        checked_files.append(str(path))
+        if any("synthetic" in part.lower() for part in path.parts):
+            issues.append(
+                ValidationIssue(
+                    file_path=str(path),
+                    json_path="$",
+                    code="SYNTHETIC_IN_PRODUCTION",
+                    message="Synthetic file is forbidden inside production rules directory.",
+                )
+            )
+            continue
+        try:
+            raw = load_json_file(path)
+            syn_issues = _find_synthetic_markers(raw, str(path))
+            if syn_issues:
+                issues.extend(syn_issues)
+                continue
+        except json.JSONDecodeError:
+            pass
         issues.append(
             ValidationIssue(
-                file_path=str(rules_root),
+                file_path=str(path),
                 json_path="$",
-                code="MISSING_RULE_REGISTRY",
-                message="No registered rule_ids found; expected a valid rule-registry.json.",
+                code="UNKNOWN_RULE_SCHEMA",
+                message=(
+                    f"Unrecognized production rule filename '{path.name}'; "
+                    "every JSON under rules/ must map to a registered schema."
+                ),
             )
         )
 
-    for path in production_files:
+    # 3. Validate rule registries per server first; register rule_ids only from schema-valid docs
+    registered_rule_ids_by_server: dict[str, set[str]] = {}
+    for path in registry_files:
         checked_files.append(str(path))
-        schema_name = _resolve_schema_name(path)
-        if schema_name is None:
-            if any("synthetic" in part.lower() for part in path.parts):
-                issues.append(
-                    ValidationIssue(
-                        file_path=str(path),
-                        json_path="$",
-                        code="SYNTHETIC_IN_PRODUCTION",
-                        message="Synthetic file is forbidden inside production rules directory.",
-                    )
-                )
-            else:
-                try:
-                    raw = load_json_file(path)
-                    syn_issues = _find_synthetic_markers(raw, str(path))
-                    if syn_issues:
-                        issues.extend(syn_issues)
-                        continue
-                except json.JSONDecodeError:
-                    pass
-                issues.append(
-                    ValidationIssue(
-                        file_path=str(path),
-                        json_path="$",
-                        code="UNKNOWN_RULE_SCHEMA",
-                        message=(
-                            f"Unrecognized production rule filename '{path.name}'; "
-                            "every JSON under rules/ must map to a registered schema."
-                        ),
-                    )
-                )
-            continue
+        exp_server, exp_ver, layout_issue = _extract_expected_location(
+            path, rules_root, "rule-registry.schema.json"
+        )
+        if layout_issue is not None:
+            issues.append(layout_issue)
+        file_issues = validate_single_document(
+            path,
+            "rule-registry.schema.json",
+            rules_root,
+            allow_synthetic=False,
+            expected_server=exp_server,
+            expected_game_version=exp_ver,
+            _preloaded_schemas=preloaded_schemas,
+        )
+        issues.extend(file_issues)
+        has_structural_failure = any(
+            i.code in {"INVALID_JSON", "SCHEMA_ERROR", "DIRECTORY_METADATA_MISMATCH"}
+            for i in file_issues
+        )
+        if not has_structural_failure and layout_issue is None and exp_server is not None:
+            reg_doc = load_json_file(path)
+            ids = {
+                str(entry["rule_id"])
+                for entry in reg_doc["rules"]
+                if isinstance(entry, Mapping) and "rule_id" in entry
+            }
+            registered_rule_ids_by_server.setdefault(exp_server, set()).update(ids)
 
+    # 4. Validate martial-paths.json files and register ONLY fully validated catalogs by (srv, ver)
+    validated_catalogs: dict[tuple[str, str], Mapping[str, Any]] = {}
+    for path in catalog_files:
+        checked_files.append(str(path))
+        exp_server, exp_ver, layout_issue = _extract_expected_location(
+            path, rules_root, "martial-paths.schema.json"
+        )
+        if layout_issue is not None:
+            issues.append(layout_issue)
+        reg_ids = (
+            registered_rule_ids_by_server.get(exp_server)
+            if exp_server is not None
+            else None
+        )
+        file_issues = validate_single_document(
+            path,
+            "martial-paths.schema.json",
+            rules_root,
+            allow_synthetic=False,
+            registered_rule_ids=reg_ids,
+            expected_server=exp_server,
+            expected_game_version=exp_ver,
+            _preloaded_schemas=preloaded_schemas,
+        )
+        issues.extend(file_issues)
+        if not file_issues and layout_issue is None and exp_server and exp_ver:
+            validated_catalogs[(exp_server, exp_ver)] = load_json_file(path)
+
+    # 5. Validate core-mechanics.json files against their server's registry & version directory
+    for path in mechanics_files:
+        checked_files.append(str(path))
+        exp_server, exp_ver, layout_issue = _extract_expected_location(
+            path, rules_root, "core-mechanics.schema.json"
+        )
+        if layout_issue is not None:
+            issues.append(layout_issue)
+        reg_ids = (
+            registered_rule_ids_by_server.get(exp_server)
+            if exp_server is not None
+            else None
+        )
         issues.extend(
             validate_single_document(
                 path,
-                schema_name,
+                "core-mechanics.schema.json",
                 rules_root,
                 allow_synthetic=False,
-                registered_rule_ids=registered_rule_ids,
-                martial_paths_doc=martial_paths_doc,
+                registered_rule_ids=reg_ids,
+                expected_server=exp_server,
+                expected_game_version=exp_ver,
+                _preloaded_schemas=preloaded_schemas,
             )
         )
 
-    # Validate optional synthetic fixtures using the exact same build-config schema & rules
+    # 6. Validate production build configs using ONLY their matching validated (server, version)
+    for path in prod_build_files:
+        checked_files.append(str(path))
+        exp_server, exp_ver, layout_issue = _extract_expected_location(
+            path, rules_root, "build-config.schema.json"
+        )
+        if layout_issue is not None:
+            issues.append(layout_issue)
+        reg_ids = (
+            registered_rule_ids_by_server.get(exp_server)
+            if exp_server is not None
+            else None
+        )
+        issues.extend(
+            validate_single_document(
+                path,
+                "build-config.schema.json",
+                rules_root,
+                allow_synthetic=False,
+                registered_rule_ids=reg_ids,
+                martial_paths_catalogs=validated_catalogs,
+                expected_server=exp_server,
+                expected_game_version=exp_ver,
+                _preloaded_schemas=preloaded_schemas,
+            )
+        )
+
+    # 7. Validate optional synthetic fixtures by declared (_meta.server, _meta.game_version)
     expanded_synthetic: list[Path] = []
     for sp in synthetic_paths:
         if sp.is_dir():
@@ -799,14 +1165,24 @@ def validate_rules_directory(
 
     for sp in expanded_synthetic:
         checked_files.append(str(sp))
+        syn_reg_ids: set[str] | None = None
+        try:
+            peek = load_json_file(sp)
+            if isinstance(peek, Mapping) and isinstance(peek.get("_meta"), Mapping):
+                syn_server = str(peek["_meta"].get("server", "")).upper()
+                syn_reg_ids = registered_rule_ids_by_server.get(syn_server)
+        except json.JSONDecodeError:
+            pass
+
         issues.extend(
             validate_single_document(
                 sp,
                 "build-config.schema.json",
                 rules_root,
                 allow_synthetic=True,
-                registered_rule_ids=registered_rule_ids,
-                martial_paths_doc=martial_paths_doc,
+                registered_rule_ids=syn_reg_ids,
+                martial_paths_catalogs=validated_catalogs,
+                _preloaded_schemas=preloaded_schemas,
             )
         )
 
