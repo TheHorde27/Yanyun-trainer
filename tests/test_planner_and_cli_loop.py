@@ -218,6 +218,7 @@ def _setup_precision_gap_state(
             "chest": ("precision_rate", "outer_def"),
         },
         reference_roll_values={"precision_rate": 0.12, "outer_def": 90.0},
+        allow_synthetic_demo=True,
     )
     return state, cand_h, cand_c
 
@@ -391,6 +392,11 @@ def test_ac020_ac038_shared_equipment_multi_loadout_hengdao_vs_huiyi_same_contra
         five_stat_coeffs={"shi": {"max_phys_atk": 2.0, "white_affinity": 0.001}},
         is_synthetic=True,
     )
+    sess_joint = CultivationSession(
+        session_id="sess-joint",
+        character_id="char-dual",
+        budget_caps=(SessionBudgetCap("sess-joint", "lvzhun_stone", "115", 4, 0),),
+    )
     plan_joint = generate_single_step_plan(
         PlanningState(
             character=char,
@@ -401,11 +407,13 @@ def test_ac020_ac038_shared_equipment_multi_loadout_hengdao_vs_huiyi_same_contra
             combat_params=params_joint,
             base_snapshots_by_loadout={"L-HD": snap_hd, "L-HY": snap_hy},
             resource_balances=(ResourceBalance("char-dual", "lvzhun_stone", "115", 10, 0),),
+            active_session=sess_joint,
             cost_quotes=(_quote_for(shared_ring, slot_idx=3),),
             candidate_equipment_ids=("ring-shared",),
             candidate_tune_pools={"ring": ("max_phys_atk",)},
             reference_roll_values={"max_phys_atk": 120.0},
             now_iso="2026-11-29T00:00:00+00:00",
+            allow_synthetic_demo=True,
         )
     )
     assert plan_joint.primary_action is not None
@@ -525,6 +533,7 @@ def test_ac034_ac035_ac036_ac050_scoped_stop_loss_and_both_counterexamples() -> 
         proof_scope=scope_tune,
         combat_params=params_caps,
         search_exact_coverage=True,
+        monotonic_non_decreasing_stats=("max_phys_atk", "crit_rate"),
     )
     assert v34.status == StopLossStatus.CONDITIONAL_STOP_WARNING
     assert v34.empirical_95_score is not None and abs(v34.empirical_95_score - 99.40) < 0.01
@@ -540,6 +549,7 @@ def test_ac034_ac035_ac036_ac050_scoped_stop_loss_and_both_counterexamples() -> 
         score_equipment_fn=_score_ac034,
         proof_scope=scope_tune,
         combat_params=CombatParameters(affix_hard_caps=None),
+        monotonic_non_decreasing_stats=("max_phys_atk", "crit_rate"),
     )
     assert v35_nocaps.status == StopLossStatus.CONDITIONAL_STOP_WARNING
     assert "AFFIX_HARD_CAPS_UNVERIFIED_RULE_006" in v35_nocaps.unverified_assumptions
@@ -552,6 +562,7 @@ def test_ac034_ac035_ac036_ac050_scoped_stop_loss_and_both_counterexamples() -> 
         proof_scope=scope_tune,
         combat_params=params_caps,
         search_exact_coverage=False,
+        monotonic_non_decreasing_stats=("max_phys_atk", "crit_rate"),
     )
     assert v35_approx.status == StopLossStatus.CONDITIONAL_STOP_WARNING
     assert "SEARCH_COVERAGE_APPROXIMATE_OR_TRUNCATED" in v35_approx.unverified_assumptions
@@ -565,6 +576,7 @@ def test_ac034_ac035_ac036_ac050_scoped_stop_loss_and_both_counterexamples() -> 
         proof_scope=scope_tune,
         combat_params=params_caps,
         search_exact_coverage=True,
+        monotonic_non_decreasing_stats=("max_phys_atk", "crit_rate"),
     )
     assert v36.status == StopLossStatus.HARD_STOP_LOSS
     assert v36.proof_scope.covered_scope == "remaining_2_tune_slots_only"
@@ -624,6 +636,7 @@ def test_ac034_ac035_ac036_ac050_scoped_stop_loss_and_both_counterexamples() -> 
         combat_params=params_50,
         budget_transmute_stones=2,
         single_step_only=True,
+        monotonic_non_decreasing_stats=("X1", "X2", "X3", "X4"),
     )
     assert v50_single.status == StopLossStatus.CONDITIONAL_STOP_WARNING
     assert v50_single.proof_scope.covered_scope == "single_next_correction_only"
@@ -640,6 +653,7 @@ def test_ac034_ac035_ac036_ac050_scoped_stop_loss_and_both_counterexamples() -> 
         combat_params=params_50,
         budget_transmute_stones=2,
         single_step_only=False,
+        monotonic_non_decreasing_stats=("X1", "X2", "X3", "X4"),
     )
     assert v50_full.status != StopLossStatus.HARD_STOP_LOSS
     assert v50_full.provable_upper_bound_score is not None
@@ -767,6 +781,11 @@ def test_ac002_graduated_item_persisted_across_restart_serves_as_planner_benchma
     repo1.save_loadout(ld)
     repo1.set_active_loadout("char-grad", "L1")
     repo1.set_resource_balance(ResourceBalance("char-grad", "lvzhun_stone", "115", 10, 0))
+    repo1.open_session(
+        character_id="char-grad",
+        initial_caps=[("lvzhun_stone", "115", 4)],
+        goal_summary="AC-002 毕业基准测试轮次",
+    )
     repo1.save_cost_quote(_quote_for(weak_blank, slot_idx=4))
     repo1.save_cost_quote(_quote_for(grad_ring, slot_idx=4))
 
@@ -805,11 +824,13 @@ def test_ac002_graduated_item_persisted_across_restart_serves_as_planner_benchma
             combat_params=params,
             base_snapshot=snap,
             resource_balances=tuple(repo2.list_resource_balances("char-grad")),
+            active_session=repo2.get_active_session("char-grad"),
             cost_quotes=tuple(repo2.list_cost_quotes("char-grad")),
             candidate_equipment_ids=None,  # Default discovery must skip graduated piece!
             candidate_tune_pools={"ring": ("max_phys_atk", "crit_rate")},
             reference_roll_values={"max_phys_atk": 120.0, "crit_rate": 0.12},
             now_iso="2026-11-29T00:00:00+00:00",
+            allow_synthetic_demo=True,
         )
     )
     all_targets = {

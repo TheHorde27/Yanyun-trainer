@@ -17,6 +17,7 @@ from yanyun_optimizer.domain.enums import (
     LifecycleStatus,
     LoadoutSlotKey,
     Rarity,
+    SessionStatus,
     SlotType,
     TransmuteStatus,
 )
@@ -31,10 +32,10 @@ from yanyun_optimizer.domain.models import (
     SessionBudgetCap,
 )
 from yanyun_optimizer.domain.policies import (
-    effective_available_resource,
     is_eligible_material_candidate,
 )
 from yanyun_optimizer.optimizer.search import (
+    SLOT_SEARCH_ORDER,
     LoadoutSearchRequest,
     LoadoutSearchResult,
     optimize_loadout,
@@ -49,6 +50,7 @@ from yanyun_optimizer.planner.models import (
     SCARCE_IRREVERSIBLE_RESOURCES,
     CandidateActionEvaluation,
     DecisionPlanOutput,
+    FreeSwapSlotChange,
     OutcomeScenario,
     PlanningState,
     RecommendationKind,
@@ -57,6 +59,7 @@ from yanyun_optimizer.planner.models import (
     StopLossVerdict,
 )
 from yanyun_optimizer.planner.stop_loss import (
+    PROVABLY_MONOTONIC_COMBAT_MATH_STATS,
     evaluate_transmute_correction_stop_loss,
     evaluate_tuning_stop_loss,
 )
@@ -95,26 +98,49 @@ def _affix_unit(stat_id: str) -> str:
     return "ratio" if stat_id in PERCENT_UNIT_STATS else "flat"
 
 
-def _resolve_effective_budgets(
+def _resolve_resource_budgets(
     balances: Sequence[ResourceBalance],
     active_session: CultivationSession | None,
-) -> dict[str, int]:
-    """Compute effective available budget per resource key (code@tier) using Sprint 1.2 contract."""
+) -> tuple[dict[str, int], dict[str, dict[str, Any]]]:
+    """Compute stock, safety_floor, and active-session budgets separately per code@tier."""
     bal_map = {(b.resource_code, b.tier_scope): b for b in balances}
+    session_is_active = (
+        active_session is not None and active_session.status == SessionStatus.ACTIVE
+    )
     all_keys = set(bal_map.keys())
-    if active_session is not None:
+    if session_is_active and active_session is not None:
         for cap in active_session.budget_caps:
             all_keys.add((cap.resource_code, cap.tier_scope))
 
     effective: dict[str, int] = {}
+    breakdown: dict[str, dict[str, Any]] = {}
     for code, tier in sorted(all_keys):
         bal = bal_map.get((code, tier))
-        budget_cap = active_session.get_cap(code, tier) if active_session is not None else None
         if bal is None:
-            effective[f"{code}@{tier}"] = 0
-        else:
-            effective[f"{code}@{tier}"] = effective_available_resource(bal, budget_cap)
-    return effective
+            bal = bal_map.get((code, "ALL"))
+        stock_qty = bal.quantity if bal is not None else 0
+        safety_floor = bal.safety_floor if bal is not None else 0
+        stock_above_floor = max(0, stock_qty - safety_floor)
+
+        budget_cap: SessionBudgetCap | None = None
+        if session_is_active and active_session is not None:
+            budget_cap = active_session.get_cap(code, tier) or active_session.get_cap(code, "ALL")
+
+        session_authorized = budget_cap is not None
+        session_rem = budget_cap.remaining_budget if budget_cap is not None else None
+        eff_avail = min(stock_above_floor, session_rem) if session_rem is not None else 0
+
+        key_str = f"{code}@{tier}"
+        effective[key_str] = eff_avail
+        breakdown[key_str] = {
+            "stock_quantity": stock_qty,
+            "safety_floor": safety_floor,
+            "stock_above_floor": stock_above_floor,
+            "session_authorized": session_authorized,
+            "session_remaining_budget": session_rem,
+            "effective_available": eff_avail,
+        }
+    return effective, breakdown
 
 
 def _check_action_affordability(
@@ -125,10 +151,23 @@ def _check_action_affordability(
     active_session: CultivationSession | None,
     eligible_material_ids: Sequence[str],
     target_equipment_id: str,
-) -> tuple[bool, tuple[str, ...]]:
-    """Enforce stock, safety_floor, active session remaining_budget, and fodder exclusivity."""
+) -> tuple[bool, tuple[str, ...], tuple[str, ...]]:
+    """Enforce stock/floor and ACTIVE session authorization/budget strictly independently."""
     bal_map = {(b.resource_code, b.tier_scope): b for b in balances}
     blocking: list[str] = []
+    prompts: list[str] = []
+    session_is_active = (
+        active_session is not None and active_session.status == SessionStatus.ACTIVE
+    )
+    has_positive_material_cost = any(
+        req > 0 and code != "fodder_equipment" for code, req in costs.items()
+    )
+    if has_positive_material_cost and not session_is_active:
+        blocking.append("BLOCKED_NO_ACTIVE_SESSION")
+        prompts.append(
+            "当前没有处于 ACTIVE 状态的本轮培养会话，已暂停付费材料消耗建议；"
+            "请先开启本轮培养会话并设定资源预算上限。"
+        )
 
     for code, required in sorted(costs.items()):
         if required <= 0:
@@ -137,32 +176,114 @@ def _check_action_affordability(
             available_fodder = [eid for eid in eligible_material_ids if eid != target_equipment_id]
             if len(available_fodder) < required:
                 blocking.append("BLOCKED_INSUFFICIENT_ELIGIBLE_FODDER")
+                prompts.append("可用未受保护素材装备数量不足，已停止推荐消耗素材。")
             continue
 
-        # Look up tier-specific first, then 'ALL'
-        key_scope = tier_scope
+        # 1) Stock & safety_floor evaluated independently of session caps
         bal = bal_map.get((code, tier_scope))
-        if bal is None and (code, "ALL") in bal_map:
-            bal = bal_map[(code, "ALL")]
-            key_scope = "ALL"
-
-        cap: SessionBudgetCap | None = None
-        if active_session is not None:
-            cap = active_session.get_cap(code, key_scope) or active_session.get_cap(code, "ALL")
-
-        if cap is not None and cap.remaining_budget < required:
-            blocking.append(f"BLOCKED_SESSION_BUDGET_EXHAUSTED:{code}")
-            continue
-
+        if bal is None:
+            bal = bal_map.get((code, "ALL"))
         stock_avail = max(0, bal.quantity - bal.safety_floor) if bal is not None else 0
         if stock_avail < required:
             blocking.append(f"BLOCKED_SAFETY_FLOOR_OR_STOCK:{code}")
+            prompts.append(
+                f"资源 {code}（等阶 {tier_scope}）高于最低保留线的可用库存为 {stock_avail}，"
+                f"不足本次所需 {required}。"
+            )
+
+        # 2) ACTIVE session authorization & remaining budget evaluated independently
+        if session_is_active and active_session is not None:
+            cap = active_session.get_cap(code, tier_scope) or active_session.get_cap(code, "ALL")
+            if cap is None:
+                blocking.append(f"BLOCKED_SESSION_RESOURCE_UNAUTHORIZED:{code}@{tier_scope}")
+                prompts.append(
+                    f"当前 ACTIVE 培养轮次未授权资源 {code}（等阶范围 {tier_scope}）的消耗预算，"
+                    "已暂停对应付费建议。"
+                )
+            elif cap.remaining_budget < required:
+                blocking.append(f"BLOCKED_SESSION_BUDGET_EXHAUSTED:{code}")
+                prompts.append(
+                    f"当前培养轮次资源 {code} 剩余预算为 {cap.remaining_budget}，"
+                    f"不足本次所需 {required}，已停止推荐消耗该材料。"
+                )
+
+    return len(blocking) == 0, tuple(dict.fromkeys(blocking)), tuple(dict.fromkeys(prompts))
+
+
+def _has_unverified_user_parameters(state: PlanningState) -> bool:
+    """Detect user-supplied numeric overrides not verified by the authoritative RulePack."""
+    rp = state.rule_pack
+    cp = state.combat_params
+    if cp.resistance_r is not None and not rp.is_param_verified("effective_rate_resistance_cn_115"):
+        return True
+    if cp.affix_hard_caps is not None and not rp.is_param_verified("affix_max_values_115"):
+        return True
+    if cp.five_stat_coeffs is not None and not rp.is_param_verified("five_stat_conversion_115"):
+        return True
+    if (cp.set_2pc_bonuses or cp.set_4pc_bonuses) and not rp.is_param_verified("set_bonuses_115"):
+        return True
+    return bool(
+        (state.candidate_tune_pools or state.reference_roll_values)
+        and not rp.is_param_verified("affix_max_values_115")
+    )
+
+
+def _monotonic_stats_for_state(state: PlanningState) -> frozenset[str]:
+    """Return stats mathematically proven monotonically non-decreasing in combat_math.py."""
+    mono = set(PROVABLY_MONOTONIC_COMBAT_MATH_STATS)
+    if state.combat_params.five_stat_coeffs is not None:
+        for fs_id, mapping in state.combat_params.five_stat_coeffs.items():
+            if mapping and all(
+                coeff >= 0.0 and target_stat in PROVABLY_MONOTONIC_COMBAT_MATH_STATS
+                for target_stat, coeff in mapping.items()
+            ):
+                mono.add(fs_id)
+    return frozenset(mono)
+
+
+def _compute_free_swap_changes(
+    base_loadout: Loadout,
+    best_loadout: Loadout,
+    equipments_by_id: Mapping[str, Equipment],
+) -> tuple[FreeSwapSlotChange, ...]:
+    """Diff current loadout vs recommended optimal loadout into actionable read-only slot swaps."""
+    cur_by_key = {s.slot_key: s for s in base_loadout.slots}
+    rec_by_key = {s.slot_key: s for s in best_loadout.slots}
+    changes: list[FreeSwapSlotChange] = []
+    for sk in SLOT_SEARCH_ORDER:
+        cur_s = cur_by_key.get(sk)
+        rec_s = rec_by_key.get(sk)
+        if rec_s is None:
             continue
-
-        if bal is not None and effective_available_resource(bal, cap) < required:
-            blocking.append(f"BLOCKED_BUDGET_CONSTRAINT:{code}")
-
-    return len(blocking) == 0, tuple(blocking)
+        cur_eq_id = cur_s.equipment_id if cur_s is not None else None
+        cur_set = cur_s.selected_set_id if cur_s is not None else None
+        if cur_eq_id == rec_s.equipment_id and cur_set == rec_s.selected_set_id:
+            continue
+        cur_eq = equipments_by_id.get(cur_eq_id) if cur_eq_id is not None else None
+        rec_eq = equipments_by_id.get(rec_s.equipment_id)
+        if cur_eq_id is None:
+            kind = "FILL_EMPTY_SLOT"
+        elif cur_eq_id == rec_s.equipment_id:
+            kind = "SET_SWITCH_ONLY"
+        elif cur_set == rec_s.selected_set_id:
+            kind = "EQUIP_SWAP"
+        else:
+            kind = "EQUIP_AND_SET_SWAP"
+        changes.append(
+            FreeSwapSlotChange(
+                slot_key=sk.value,
+                current_equipment_id=cur_eq_id,
+                current_equipment_name=cur_eq.name if cur_eq is not None else None,
+                current_selected_set_id=cur_set,
+                recommended_equipment_id=rec_s.equipment_id,
+                recommended_equipment_name=(
+                    rec_eq.name if rec_eq is not None else rec_s.equipment_id
+                ),
+                recommended_selected_set_id=rec_s.selected_set_id,
+                change_kind=kind,
+            )
+        )
+    return tuple(changes)
 
 
 def _snapshot_for_loadout(state: PlanningState, loadout: Loadout) -> BaseStatSnapshot | None:
@@ -443,12 +564,19 @@ def generate_single_step_plan(state: PlanningState) -> DecisionPlanOutput:
         if is_eligible_material_candidate(eq, refs_by_eq.get(eq.equipment_id, ()))
     )
 
-    # 2. Joint remaining effective budgets
-    remaining_budgets = _resolve_effective_budgets(state.resource_balances, state.active_session)
+    # 2. Separated stock/safety_floor vs active-session remaining effective budgets
+    remaining_budgets, budget_breakdown = _resolve_resource_budgets(
+        state.resource_balances, state.active_session
+    )
+    is_explicit_synthetic = state.allow_synthetic_demo and state.combat_params.is_synthetic
+    unverified_user_params = (not is_explicit_synthetic) and _has_unverified_user_parameters(state)
+    monotonic_stats = _monotonic_stats_for_state(state)
 
     # 3. Baseline snapshot evaluation across all target loadouts
     baseline_evals: dict[str, SnapshotEvaluation] = {}
     pending_reasons: list[str] = []
+    if unverified_user_params:
+        pending_reasons.append("UNVERIFIED_USER_SUPPLIED_PARAMETERS")
     baseline_weighted: float | None = 0.0
     for ld in target_loadouts:
         ev = evaluate_loadout_snapshot(
@@ -469,6 +597,7 @@ def generate_single_step_plan(state: PlanningState) -> DecisionPlanOutput:
     # 4. Zero-cost free loadout & unlocked-set optimization on primary target loadout
     free_opt: LoadoutSearchResult | None = None
     free_swap_delta: float | None = None
+    free_swap_changes: tuple[FreeSwapSlotChange, ...] = ()
     if target_loadouts:
         primary_ld = target_loadouts[0]
         primary_base_ev = baseline_evals[primary_ld.loadout_id]
@@ -489,6 +618,9 @@ def generate_single_step_plan(state: PlanningState) -> DecisionPlanOutput:
             and free_opt.evaluation.score is not None
         ):
             free_swap_delta = free_opt.evaluation.score - primary_base_ev.score
+        free_swap_changes = _compute_free_swap_changes(
+            primary_ld, free_opt.best_loadout, equipments_by_id
+        )
 
     # 5. Enumerate & gate candidate single-step paid actions
     target_path_ids = tuple(ld.path_id for ld in target_loadouts)
@@ -525,6 +657,13 @@ def generate_single_step_plan(state: PlanningState) -> DecisionPlanOutput:
     for eq in candidate_equipments:
         max_tuned = _max_tuned_slots(eq)
         tier_scope = str(eq.current_tier)
+        caps_verified = is_explicit_synthetic or state.rule_pack.is_param_verified(
+            "affix_max_values_115"
+        )
+        chengyin_cap_verified = is_explicit_synthetic or (
+            state.rule_pack.chengyin_cap_scope_server.upper() == state.character.server.upper()
+            and state.rule_pack.chengyin_cap_scope_tier >= eq.current_tier
+        )
 
         # ---- A. TUNE_NEXT_SLOT if not yet fully tuned ----
         if not eq.is_fully_tuned and eq.tuned_count < max_tuned:
@@ -532,6 +671,42 @@ def generate_single_step_plan(state: PlanningState) -> DecisionPlanOutput:
             act_id = f"TUNE:{eq.equipment_id}:slot{next_slot}"
             blocking: list[str] = []
             prompts: list[str] = []
+
+            # Candidate tune stat pool for this slot (excluding already-tuned stats per RULE-008)
+            existing_tuned = {
+                a.stat_id for a in eq.affixes if a.position_kind == AffixPositionKind.TUNED
+            }
+            raw_pool = state.candidate_tune_pools.get(
+                eq.slot_type.value,
+                state.candidate_tune_pools.get("default", ()),
+            )
+            legal_pool = tuple(s for s in raw_pool if s not in existing_tuned)
+
+            # Evidence & real-capture gate for non-synthetic plans (Finding 1)
+            if not is_explicit_synthetic:
+                ev_ok, ev_blocks, ev_prompts = (
+                    state.rule_pack.evaluate_real_paid_recommendation_evidence(
+                        server=state.character.server,
+                        game_version=state.character.game_version,
+                        equipment_tier=eq.current_tier,
+                        path_ids=target_path_ids,
+                        action_type=FeedbackActionType.TUNE_NEXT_SLOT,
+                        uses_five_stats=any(s in FIVE_STAT_IDS for s in legal_pool),
+                        uses_set_bonuses=bool(
+                            state.combat_params.set_2pc_bonuses
+                            or state.combat_params.set_4pc_bonuses
+                        ),
+                    )
+                )
+                if not ev_ok:
+                    blocking.extend(ev_blocks)
+                    prompts.extend(ev_prompts)
+                if unverified_user_params:
+                    blocking.append("BLOCKED_UNVERIFIED_USER_PARAMETERS")
+                    prompts.append(
+                        "用户 JSON 提供的参数、词条池或满值表未经生产规则包独立验证，"
+                        "不能通过关闭 synthetic 标记当作已验证数据放行付费消耗。"
+                    )
 
             # Baseline sufficiency gate (AC-048)
             if baseline_weighted is None:
@@ -557,7 +732,7 @@ def generate_single_step_plan(state: PlanningState) -> DecisionPlanOutput:
 
             costs = dict(q_res.quote.costs) if q_res.quote is not None else {}
             if q_res.ok:
-                afford_ok, afford_blocks = _check_action_affordability(
+                afford_ok, afford_blocks, afford_prompts = _check_action_affordability(
                     costs,
                     tier_scope=tier_scope,
                     balances=state.resource_balances,
@@ -567,17 +742,7 @@ def generate_single_step_plan(state: PlanningState) -> DecisionPlanOutput:
                 )
                 if not afford_ok:
                     blocking.extend(afford_blocks)
-                    prompts.append("当前库存安全保留线或本轮剩余预算不足，已停止推荐消耗该材料。")
-
-            # Candidate tune stat pool for this slot (excluding already-tuned stats per RULE-008)
-            existing_tuned = {
-                a.stat_id for a in eq.affixes if a.position_kind == AffixPositionKind.TUNED
-            }
-            raw_pool = state.candidate_tune_pools.get(
-                eq.slot_type.value,
-                state.candidate_tune_pools.get("default", ()),
-            )
-            legal_pool = tuple(s for s in raw_pool if s not in existing_tuned)
+                    prompts.extend(afford_prompts)
 
             # AC-040: If pool is purely five-stat driven and RULE-016 five_stat_coeffs is None
             if (
@@ -602,7 +767,7 @@ def generate_single_step_plan(state: PlanningState) -> DecisionPlanOutput:
                     eq, primary_ld_ref, equipments_by_id
                 )
 
-                def _score_eq_for_sl(trial_eq: Equipment) -> float:
+                def _score_eq_for_sl(trial_eq: Equipment) -> float | None:
                     val, _ = _weighted_multi_loadout_score(
                         target_loadouts,
                         equipments_by_id,
@@ -610,11 +775,13 @@ def generate_single_step_plan(state: PlanningState) -> DecisionPlanOutput:
                         state=state,
                         bound_loadouts_by_id=bound_loadouts_by_id,
                     )
-                    return val if val is not None else 0.0
+                    return val
 
                 sl_baseline = baseline_weighted
                 if bm_eq is not None and primary_ld_ref.path_id in bm_eq.graduated_for_paths:
-                    sl_baseline = max(sl_baseline, _score_eq_for_sl(bm_eq))
+                    bm_score = _score_eq_for_sl(bm_eq)
+                    if bm_score is not None:
+                        sl_baseline = max(sl_baseline, bm_score)
 
                 scope = StopLossProofScope(
                     budget_scope=dict(remaining_budgets),
@@ -633,6 +800,9 @@ def generate_single_step_plan(state: PlanningState) -> DecisionPlanOutput:
                     proof_scope=scope,
                     combat_params=state.combat_params,
                     search_exact_coverage=True,
+                    caps_verified=caps_verified,
+                    chengyin_cap_verified=chengyin_cap_verified,
+                    monotonic_non_decreasing_stats=monotonic_stats,
                 )
                 stop_loss_verdicts.append(sl_verdict)
 
@@ -798,6 +968,34 @@ def generate_single_step_plan(state: PlanningState) -> DecisionPlanOutput:
                 blocking.append("BLOCKED_MISSING_BASELINE_PANEL")
                 prompts.append("缺少角色基准面板，暂停依赖三率上限的转律付费推荐。")
 
+            # Evidence & real-capture gate for non-synthetic transmutation plans (Finding 1)
+            if not is_explicit_synthetic:
+                ev_ok, ev_blocks, ev_prompts = (
+                    state.rule_pack.evaluate_real_paid_recommendation_evidence(
+                        server=state.character.server,
+                        game_version=state.character.game_version,
+                        equipment_tier=eq.current_tier,
+                        path_ids=target_path_ids,
+                        action_type=tr_op,
+                        uses_five_stats=any(
+                            s in FIVE_STAT_IDS for s in tr_assessment.candidate_pool
+                        ),
+                        uses_set_bonuses=bool(
+                            state.combat_params.set_2pc_bonuses
+                            or state.combat_params.set_4pc_bonuses
+                        ),
+                    )
+                )
+                if not ev_ok:
+                    blocking.extend(ev_blocks)
+                    prompts.extend(ev_prompts)
+                if unverified_user_params:
+                    blocking.append("BLOCKED_UNVERIFIED_USER_PARAMETERS")
+                    prompts.append(
+                        "用户 JSON 提供的参数、词条池或满值表未经生产规则包独立验证，"
+                        "不能通过关闭 synthetic 标记当作已验证数据放行付费消耗。"
+                    )
+
             q_res = resolve_action_cost_quote(
                 state.cost_quotes,
                 eq,
@@ -813,7 +1011,7 @@ def generate_single_step_plan(state: PlanningState) -> DecisionPlanOutput:
 
             costs = dict(q_res.quote.costs) if q_res.quote is not None else {}
             if q_res.ok:
-                afford_ok, afford_blocks = _check_action_affordability(
+                afford_ok, afford_blocks, afford_prompts = _check_action_affordability(
                     costs,
                     tier_scope=tier_scope,
                     balances=state.resource_balances,
@@ -823,7 +1021,7 @@ def generate_single_step_plan(state: PlanningState) -> DecisionPlanOutput:
                 )
                 if not afford_ok:
                     blocking.extend(afford_blocks)
-                    prompts.append("转律石安全保留线或本轮剩余预算不足，已停止推荐转律。")
+                    prompts.extend(afford_prompts)
 
             if (
                 tr_assessment.eligible
@@ -848,7 +1046,7 @@ def generate_single_step_plan(state: PlanningState) -> DecisionPlanOutput:
                 )
                 stone_budget = remaining_budgets.get(
                     f"transmute_stone@{tier_scope}",
-                    remaining_budgets.get("transmute_stone@ALL", 1),
+                    remaining_budgets.get("transmute_stone@ALL", 0),
                 )
                 scope = StopLossProofScope(
                     budget_scope={"transmute_stone": stone_budget},
@@ -859,7 +1057,7 @@ def generate_single_step_plan(state: PlanningState) -> DecisionPlanOutput:
                     covered_scope="transmute_correction_in_horizon",
                 )
 
-                def _score_tr_eq(trial_eq: Equipment) -> float:
+                def _score_tr_eq(trial_eq: Equipment) -> float | None:
                     val, _ = _weighted_multi_loadout_score(
                         target_loadouts,
                         equipments_by_id,
@@ -867,11 +1065,13 @@ def generate_single_step_plan(state: PlanningState) -> DecisionPlanOutput:
                         state=state,
                         bound_loadouts_by_id=bound_loadouts_by_id,
                     )
-                    return val if val is not None else 0.0
+                    return val
 
                 tr_sl_baseline = baseline_weighted
                 if bm_eq is not None and primary_ld_ref.path_id in bm_eq.graduated_for_paths:
-                    tr_sl_baseline = max(tr_sl_baseline, _score_tr_eq(bm_eq))
+                    bm_tr_score = _score_tr_eq(bm_eq)
+                    if bm_tr_score is not None:
+                        tr_sl_baseline = max(tr_sl_baseline, bm_tr_score)
 
                 tr_sl_verdict = evaluate_transmute_correction_stop_loss(
                     eq,
@@ -883,6 +1083,8 @@ def generate_single_step_plan(state: PlanningState) -> DecisionPlanOutput:
                     rule_pack=state.rule_pack,
                     combat_params=state.combat_params,
                     budget_transmute_stones=max(1, stone_budget),
+                    caps_verified=caps_verified,
+                    monotonic_non_decreasing_stats=monotonic_stats,
                 )
                 stop_loss_verdicts.append(tr_sl_verdict)
 
@@ -1036,8 +1238,23 @@ def generate_single_step_plan(state: PlanningState) -> DecisionPlanOutput:
         summary_lines.append(
             f"【首要建议：零消耗换装/切换已解锁套装】预计提升 {free_swap_delta:+.2f}"
             f"（搜索保证={free_opt.optimality_guarantee.value}，左4={free_opt.set_shape_left} / "
-            f"右4={free_opt.set_shape_right}），零材料消耗且完全可逆。"
+            f"右4={free_opt.set_shape_right}），零材料消耗且完全可逆（只读建议，未改写配装）。"
         )
+        if free_swap_changes:
+            summary_lines.append("【可执行免费换装清单（只读建议，请在游戏内自行操作）】")
+            for ch in free_swap_changes:
+                cur_desc = (
+                    f"{ch.current_equipment_name}({ch.current_equipment_id})"
+                    if ch.current_equipment_id is not None
+                    else "空槽"
+                )
+                cur_set = ch.current_selected_set_id or "无"
+                rec_set = ch.recommended_selected_set_id or "无"
+                summary_lines.append(
+                    f"  - 槽位 {ch.slot_key}（{ch.change_kind}）：当前 {cur_desc}[套装:{cur_set}]"
+                    f" -> 建议 {ch.recommended_equipment_name}({ch.recommended_equipment_id})"
+                    f"[选用套装:{rec_set}]"
+                )
         hold_cmp = {
             "threshold": hold_threshold,
             "best_paid_roi": best_paid_roi,
@@ -1109,7 +1326,12 @@ def generate_single_step_plan(state: PlanningState) -> DecisionPlanOutput:
     return DecisionPlanOutput(
         character_id=state.character.character_id,
         state_version=state.character.state_version,
-        session_id=state.active_session.session_id if state.active_session else None,
+        session_id=(
+            state.active_session.session_id
+            if state.active_session is not None
+            and state.active_session.status == SessionStatus.ACTIVE
+            else None
+        ),
         evaluated_at=state.now_iso,
         recommendation_kind=rec_kind,
         baseline_weighted_score=baseline_weighted,
@@ -1125,5 +1347,7 @@ def generate_single_step_plan(state: PlanningState) -> DecisionPlanOutput:
         stop_loss_verdicts=tuple(stop_loss_verdicts),
         pending_verification_reasons=tuple(dict.fromkeys(pending_reasons)),
         summary_lines=tuple(summary_lines),
-        is_synthetic_model=state.combat_params.is_synthetic,
+        is_synthetic_model=is_explicit_synthetic,
+        free_swap_changes=free_swap_changes,
+        resource_budget_breakdown=budget_breakdown,
     )

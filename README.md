@@ -45,11 +45,12 @@ npm.cmd --prefix frontend install
 .\.venv\Scripts\python.exe -m yanyun_optimizer.cli demo-loop --example huiyi --db "$env:TEMP\yanyun_huiyi_demo.db"
 ```
 
-**分步手动试用（初始化档案 → 生成第 1 步计划 → 录入游戏内实操反馈 → 为新修订补充单步报价 → 重算下一步 → 查看档案状态）**：
+**分步手动试用（原子初始化档案 → 显式合成演示生成第 1 步计划 → 原子幂等录入反馈 → 为新修订补充单步报价 → 普通 `plan` 获取只读免费换装清单 → 查看状态）**：
+> 说明：普通 `plan`（不加 `--synthetic-demo`）严格依据生产规则包来源/范围与实机验收状态门禁真实材料消耗建议（当前国服 115 阶为 `PENDING_REAL_DATA_CAPTURE`，自动暂停真实付费消耗并保留只读免费换装清单与 `HOLD`）；仅在显式携带 `--synthetic-demo` 且加载 `synthetic: true` 合成夹具时才允许演示合成付费步骤。
 ```powershell
 $db = "$env:TEMP\yanyun_manual_trial.db"
 .\.venv\Scripts\python.exe -m yanyun_optimizer.cli init --input examples/synthetic/hengdao_manual_entry.json --db $db
-.\.venv\Scripts\python.exe -m yanyun_optimizer.cli plan --db $db --character-id demo-char-hengdao-001 --params examples/synthetic/hengdao_manual_entry.json
+.\.venv\Scripts\python.exe -m yanyun_optimizer.cli plan --db $db --character-id demo-char-hengdao-001 --params examples/synthetic/hengdao_manual_entry.json --synthetic-demo
 .\.venv\Scripts\python.exe -m yanyun_optimizer.cli feedback --db $db --character-id demo-char-hengdao-001 --idempotency-key MANUAL_STEP_1 --action-type TUNE_NEXT_SLOT --equipment-id eq-hd-cand-head --add-affix precision_rate:12:percent:3 --tuned-count 3 --spend lvzhun_stone:115:2 --session-id sess-hd-round-1
 .\.venv\Scripts\python.exe -m yanyun_optimizer.cli add-quote --db $db --character-id demo-char-hengdao-001 --equipment-id eq-hd-cand-head --operation TUNE_NEXT_SLOT --slot-index 4 --cost lvzhun_stone:2
 .\.venv\Scripts\python.exe -m yanyun_optimizer.cli plan --db $db --character-id demo-char-hengdao-001 --params examples/synthetic/hengdao_manual_entry.json

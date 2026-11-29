@@ -15,6 +15,7 @@ from yanyun_optimizer.planner.models import (
     SCARCE_IRREVERSIBLE_RESOURCES,
     CandidateActionEvaluation,
     DecisionPlanOutput,
+    FreeSwapSlotChange,
     OutcomeScenario,
     PlanningState,
     RecommendationKind,
@@ -24,6 +25,7 @@ from yanyun_optimizer.planner.models import (
     StopLossVerdict,
 )
 from yanyun_optimizer.planner.stop_loss import (
+    PROVABLY_MONOTONIC_COMBAT_MATH_STATS,
     evaluate_transmute_correction_stop_loss,
     evaluate_tuning_stop_loss,
 )
@@ -32,10 +34,12 @@ __all__ = [
     "DEFAULT_HOLD_ROI_THRESHOLDS",
     "DEFAULT_RESOURCE_WEIGHTS",
     "PROBABILITY_DISCLAIMER_ZH",
+    "PROVABLY_MONOTONIC_COMBAT_MATH_STATS",
     "SCARCE_IRREVERSIBLE_RESOURCES",
     "CandidateActionEvaluation",
     "CostQuoteResolution",
     "DecisionPlanOutput",
+    "FreeSwapSlotChange",
     "OutcomeScenario",
     "PlanningState",
     "RecommendationKind",

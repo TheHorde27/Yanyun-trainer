@@ -345,18 +345,23 @@ def compute_feedback_fingerprint(request: ActionFeedbackRequest) -> str:
 
     Used to distinguish true idempotent retries (same character + same operation) from
     conflicting idempotency_key reuse by another character or different operation.
+    Preserves exact historical v1/v2 fingerprint compatibility when `append_affixes` is empty.
     """
+    mut_dict = (
+        asdict(request.target_equipment_mutation)
+        if request.target_equipment_mutation is not None
+        else None
+    )
+    if mut_dict is not None and not mut_dict.get("append_affixes"):
+        mut_dict.pop("append_affixes", None)
+
     canonical_payload = {
         "character_id": request.character_id,
         "action_type": request.action_type.value,
         "attribution_mode": request.attribution_mode.value,
         "target_session_id": request.target_session_id,
         "plan_id": request.plan_id,
-        "target_equipment_mutation": (
-            asdict(request.target_equipment_mutation)
-            if request.target_equipment_mutation is not None
-            else None
-        ),
+        "target_equipment_mutation": mut_dict,
         "consumed_equipments": [asdict(c) for c in request.consumed_equipments],
         "resource_spends": [asdict(s) for s in request.resource_spends],
     }

@@ -228,6 +228,346 @@ class SqliteCharacterRepository:
         ).fetchall()
         return tuple(str(r["loadout_id"]) for r in rows)
 
+    def initialize_character_workspace(
+        self,
+        *,
+        character: Character,
+        equipments: Sequence[Equipment],
+        loadouts: Sequence[Loadout],
+        active_loadout_id: str | None = None,
+        base_snapshot: BaseStatSnapshot | None = None,
+        resource_balances: Sequence[ResourceBalance] = (),
+        session_id: str | None = None,
+        session_goal_summary: str = "",
+        session_budget_caps: Sequence[tuple[str, str, int]] = (),
+        cost_quotes: Sequence[ActionCostQuote] = (),
+        _on_stage_hook: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Atomically initialize a brand-new character workspace in ONE SQLite transaction.
+
+        - If `character.character_id` already exists, raises `CHARACTER_ALREADY_EXISTS`
+          immediately with zero writes / zero side effects.
+        - Any validation or mid-write failure rolls back every table cleanly.
+        """
+        conn = self._connect()
+        now_iso = utc_now_iso()
+        try:
+            with immediate_transaction(conn):
+                if self._get_character_in_conn(conn, character.character_id) is not None:
+                    raise DomainError(
+                        code="CHARACTER_ALREADY_EXISTS",
+                        message=(
+                            f"Character '{character.character_id}' already exists; refusing to "
+                            "overwrite existing equipments, stock, session budget, quotes, or "
+                            "state_version via init."
+                        ),
+                    )
+                if character.active_loadout_id is not None:
+                    raise DomainError(
+                        code="INVALID_INITIAL_ACTIVE_LOADOUT",
+                        message=(
+                            "Pass active_loadout_id as an argument to "
+                            "initialize_character_workspace() rather than on Character."
+                        ),
+                    )
+
+                conn.execute(
+                    """
+                    INSERT INTO characters (
+                        character_id, name, server, game_version, rule_tier, season_phase,
+                        active_loadout_id, state_version, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, NULL, 1, ?, ?);
+                    """,
+                    (
+                        character.character_id,
+                        character.name,
+                        character.server,
+                        character.game_version,
+                        character.rule_tier,
+                        character.season_phase,
+                        character.created_at,
+                        now_iso,
+                    ),
+                )
+                if _on_stage_hook is not None:
+                    _on_stage_hook("after_character")
+
+                eq_by_id: dict[str, Equipment] = {}
+                for eq in equipments:
+                    if eq.character_id != character.character_id:
+                        raise CrossCharacterOwnershipError(
+                            code="CROSS_CHARACTER_EQUIPMENT_CONFLICT",
+                            message=(
+                                f"Equipment '{eq.equipment_id}' character_id '{eq.character_id}' "
+                                f"does not match '{character.character_id}'."
+                            ),
+                        )
+                    existing_eq = self._get_equipment_in_conn(conn, eq.equipment_id)
+                    if existing_eq is not None:
+                        raise CrossCharacterOwnershipError(
+                            code="CROSS_CHARACTER_EQUIPMENT_CONFLICT",
+                            message=(
+                                f"Equipment '{eq.equipment_id}' already exists for character "
+                                f"'{existing_eq.character_id}'."
+                            ),
+                        )
+                    self._upsert_equipment_in_conn(
+                        conn,
+                        eq,
+                        revision_reason="INITIAL_CREATE",
+                        previous_revision_id=None,
+                        now_iso=now_iso,
+                    )
+                    eq_by_id[eq.equipment_id] = eq
+                if _on_stage_hook is not None:
+                    _on_stage_hook("after_equipments")
+
+                loadout_ids: list[str] = []
+                for ld in loadouts:
+                    if ld.character_id != character.character_id:
+                        raise CrossCharacterOwnershipError(
+                            code="CROSS_CHARACTER_LOADOUT_CONFLICT",
+                            message=(
+                                f"Loadout '{ld.loadout_id}' character_id '{ld.character_id}' "
+                                f"does not match '{character.character_id}'."
+                            ),
+                        )
+                    existing_ld = conn.execute(
+                        "SELECT character_id FROM loadouts WHERE loadout_id = ?;",
+                        (ld.loadout_id,),
+                    ).fetchone()
+                    if existing_ld is not None:
+                        raise CrossCharacterOwnershipError(
+                            code="CROSS_CHARACTER_LOADOUT_CONFLICT",
+                            message=(
+                                f"Loadout '{ld.loadout_id}' already exists for character "
+                                f"'{existing_ld['character_id']}'."
+                            ),
+                        )
+                    for slot in ld.slots:
+                        if slot.loadout_id != ld.loadout_id:
+                            raise DomainError(
+                                code="LOADOUT_SLOT_ID_MISMATCH",
+                                message=(
+                                    f"Slot loadout_id '{slot.loadout_id}' does not match "
+                                    f"target loadout '{ld.loadout_id}'."
+                                ),
+                            )
+                    validate_loadout_slots(ld.slots, eq_by_id)
+                    conn.execute(
+                        """
+                        INSERT INTO loadouts (
+                            loadout_id, character_id, name, path_id, sub_build_id,
+                            martial_art_main_id, martial_art_sub_id, scene, role_priority,
+                            priority_weight, inner_ways_json, bow_set_type, pinned_slots_json,
+                            created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        """,
+                        (
+                            ld.loadout_id,
+                            ld.character_id,
+                            ld.name,
+                            ld.path_id,
+                            ld.sub_build_id,
+                            ld.martial_art_main_id,
+                            ld.martial_art_sub_id,
+                            ld.scene.value,
+                            ld.role_priority,
+                            ld.priority_weight,
+                            _json_dumps(list(ld.inner_ways)),
+                            ld.bow_set_type,
+                            _json_dumps([k.value for k in ld.pinned_slots]),
+                            ld.created_at,
+                            now_iso,
+                        ),
+                    )
+                    for slot in ld.slots:
+                        conn.execute(
+                            "INSERT INTO loadout_slots"
+                            "(loadout_id, slot_key, equipment_id, selected_set_id) "
+                            "VALUES (?, ?, ?, ?);",
+                            (
+                                ld.loadout_id,
+                                slot.slot_key.value,
+                                slot.equipment_id,
+                                slot.selected_set_id,
+                            ),
+                        )
+                    loadout_ids.append(ld.loadout_id)
+
+                resolved_active_ld = active_loadout_id
+                if resolved_active_ld is None and loadout_ids:
+                    resolved_active_ld = loadout_ids[0]
+                if resolved_active_ld is not None:
+                    if resolved_active_ld not in loadout_ids:
+                        raise EntityNotFoundError(
+                            code="LOADOUT_NOT_FOUND",
+                            message=(
+                                f"active_loadout_id '{resolved_active_ld}' was not found among "
+                                "initialized loadouts."
+                            ),
+                        )
+                    conn.execute(
+                        "UPDATE characters SET active_loadout_id = ?, updated_at = ? "
+                        "WHERE character_id = ?;",
+                        (resolved_active_ld, now_iso, character.character_id),
+                    )
+                if _on_stage_hook is not None:
+                    _on_stage_hook("after_loadouts")
+
+                if base_snapshot is not None:
+                    if base_snapshot.character_id != character.character_id:
+                        raise CrossCharacterOwnershipError(
+                            code="CROSS_CHARACTER_SNAPSHOT_CONFLICT",
+                            message="BaseStatSnapshot character_id mismatch.",
+                        )
+                    conn.execute(
+                        """
+                        INSERT INTO base_stat_snapshots (
+                            snapshot_id, character_id, mode, bound_loadout_id,
+                            observed_panel_json, derived_base_panel_json, captured_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?);
+                        """,
+                        (
+                            base_snapshot.snapshot_id,
+                            base_snapshot.character_id,
+                            base_snapshot.mode.value,
+                            base_snapshot.bound_loadout_id,
+                            _json_dumps(base_snapshot.observed_panel),
+                            _json_dumps(base_snapshot.derived_base_panel),
+                            base_snapshot.captured_at,
+                        ),
+                    )
+
+                for bal in resource_balances:
+                    if bal.character_id != character.character_id:
+                        raise CrossCharacterOwnershipError(
+                            code="CROSS_CHARACTER_BALANCE_CONFLICT",
+                            message="ResourceBalance character_id mismatch.",
+                        )
+                    if bal.quantity < 0 or bal.safety_floor < 0:
+                        raise DomainError(
+                            code="INVALID_RESOURCE_BALANCE",
+                            message="Resource quantity and safety_floor must be non-negative.",
+                        )
+                    conn.execute(
+                        """
+                        INSERT INTO resource_balances (
+                            character_id, resource_code, tier_scope, quantity, safety_floor,
+                            updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?);
+                        """,
+                        (
+                            bal.character_id,
+                            bal.resource_code,
+                            bal.tier_scope,
+                            bal.quantity,
+                            bal.safety_floor,
+                            now_iso,
+                        ),
+                    )
+                if _on_stage_hook is not None:
+                    _on_stage_hook("after_balances")
+
+                created_session_id: str | None = None
+                if session_id is not None or session_budget_caps or session_goal_summary:
+                    sid = session_id or new_uuid7()
+                    conn.execute(
+                        "INSERT INTO cultivation_sessions"
+                        "(session_id, character_id, status, goal_summary, created_at) "
+                        "VALUES (?, ?, 'ACTIVE', ?, ?);",
+                        (sid, character.character_id, session_goal_summary, now_iso),
+                    )
+                    for resource_code, tier_scope, budget in session_budget_caps:
+                        if budget < 0:
+                            raise DomainError(
+                                code="INVALID_BUDGET",
+                                message="initial_budget must be non-negative.",
+                            )
+                        conn.execute(
+                            "INSERT INTO session_budget_caps"
+                            "(session_id, resource_code, tier_scope, initial_budget, "
+                            "spent_in_session) VALUES (?, ?, ?, ?, 0);",
+                            (sid, resource_code, tier_scope, budget),
+                        )
+                    created_session_id = sid
+                if _on_stage_hook is not None:
+                    _on_stage_hook("after_session")
+
+                quote_ids: list[str] = []
+                for quote in cost_quotes:
+                    if quote.character_id != character.character_id:
+                        raise CrossCharacterOwnershipError(
+                            code="CROSS_CHARACTER_QUOTE_CONFLICT",
+                            message="ActionCostQuote character_id mismatch.",
+                        )
+                    validate_quote_binding_invariants(quote)
+                    if quote.equipment_id is not None and quote.equipment_id not in eq_by_id:
+                        raise EntityNotFoundError(
+                            code="EQUIPMENT_NOT_FOUND",
+                            message=(
+                                f"Quoted equipment '{quote.equipment_id}' not found in "
+                                "initialized workspace."
+                            ),
+                        )
+                    conn.execute(
+                        """
+                        INSERT INTO action_cost_quotes (
+                            quote_id, character_id, source, equipment_id,
+                            applicable_equipment_revision_id, rule_id, server, game_version,
+                            current_tier, rarity, slot_type, target_slot_index, operation_type,
+                            costs_json, captured_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        """,
+                        (
+                            quote.quote_id,
+                            quote.character_id,
+                            quote.source.value,
+                            quote.equipment_id,
+                            quote.applicable_equipment_revision_id,
+                            quote.rule_id,
+                            quote.server,
+                            quote.game_version,
+                            quote.current_tier,
+                            quote.rarity.value,
+                            quote.slot_type.value,
+                            quote.target_slot_index,
+                            quote.operation_type.value,
+                            _json_dumps(quote.costs),
+                            quote.captured_at,
+                        ),
+                    )
+                    quote_ids.append(quote.quote_id)
+
+                self._append_audit_event(
+                    conn,
+                    character.character_id,
+                    "WORKSPACE_INITIALIZED",
+                    {
+                        "equipment_count": len(eq_by_id),
+                        "loadout_count": len(loadout_ids),
+                        "session_id": created_session_id,
+                        "quote_count": len(quote_ids),
+                    },
+                    now_iso,
+                )
+                if _on_stage_hook is not None:
+                    _on_stage_hook("before_commit")
+
+            loaded_char = self.get_character(character.character_id)
+            assert loaded_char is not None
+            return {
+                "character_id": loaded_char.character_id,
+                "character_name": loaded_char.name,
+                "state_version": loaded_char.state_version,
+                "active_loadout_id": loaded_char.active_loadout_id,
+                "session_id": created_session_id,
+                "equipment_revisions": {eid: e.revision_id for eid, e in eq_by_id.items()},
+                "quote_ids": quote_ids,
+            }
+        finally:
+            conn.close()
+
     # ------------------------------------------------------------------
     # Character CRUD
     # ------------------------------------------------------------------
@@ -1879,6 +2219,21 @@ class SqliteCharacterRepository:
         hist_stats = set(equipment.historical_transmuted_stats)
         hist_stats.update(mutation.add_historical_transmuted_stats)
 
+        if mutation.new_affixes is not None:
+            resolved_affixes = mutation.new_affixes
+        elif mutation.append_affixes:
+            merged_affixes = list(equipment.affixes)
+            next_auto_slot = equipment.tuned_count + 1
+            for af in mutation.append_affixes:
+                if af.slot_index <= 0:
+                    merged_affixes.append(replace(af, slot_index=next_auto_slot))
+                    next_auto_slot += 1
+                else:
+                    merged_affixes.append(af)
+            resolved_affixes = tuple(merged_affixes)
+        else:
+            resolved_affixes = equipment.affixes
+
         return Equipment(
             equipment_id=equipment.equipment_id,
             character_id=equipment.character_id,
@@ -1901,9 +2256,7 @@ class SqliteCharacterRepository:
             ),
             initial_set_id=equipment.initial_set_id,
             unlocked_set_ids=tuple(unlocked),
-            affixes=(
-                mutation.new_affixes if mutation.new_affixes is not None else equipment.affixes
-            ),
+            affixes=resolved_affixes,
             tuned_count=(
                 mutation.tuned_count
                 if mutation.tuned_count is not None
@@ -1974,6 +2327,7 @@ class SqliteCharacterRepository:
         self,
         request: ActionFeedbackRequest,
         *,
+        enforce_expected_revision_id: str | None = None,
         _before_commit_hook: Callable[[], None] | None = None,
     ) -> ActionFeedbackReceipt:
         """Execute an atomic, idempotent feedback transaction in SQLite (BEGIN IMMEDIATE).
@@ -2067,15 +2421,20 @@ class SqliteCharacterRepository:
                                 "accept affix or state mutations."
                             ),
                         )
+                    effective_expected_rev = (
+                        mut.expected_equipment_revision_id
+                        if mut.expected_equipment_revision_id is not None
+                        else enforce_expected_revision_id
+                    )
                     if (
-                        mut.expected_equipment_revision_id is not None
-                        and mut.expected_equipment_revision_id != target_eq.revision_id
+                        effective_expected_rev is not None
+                        and effective_expected_rev != target_eq.revision_id
                     ):
                         raise EquipmentStateConflictError(
                             code="STALE_EQUIPMENT_REVISION",
                             message=(
                                 f"Expected equipment revision "
-                                f"'{mut.expected_equipment_revision_id}', but current revision is "
+                                f"'{effective_expected_rev}', but current revision is "
                                 f"'{target_eq.revision_id}'."
                             ),
                         )

@@ -324,6 +324,7 @@ class EquipmentMutation:
     equipment_id: str
     expected_equipment_revision_id: str | None = None
     new_affixes: tuple[EquipmentAffix, ...] | None = None
+    append_affixes: tuple[EquipmentAffix, ...] = ()
     tuned_count: int | None = None
     is_fully_tuned: bool | None = None
     current_tier: int | None = None

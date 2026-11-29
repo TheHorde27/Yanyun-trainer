@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from yanyun_optimizer.domain.enums import FeedbackActionType
 from yanyun_optimizer.domain.errors import DomainError
 from yanyun_optimizer.domain.models import Loadout
 
@@ -79,6 +81,13 @@ class RulePack:
         }
     )
     chengyin_cap_factor_reference: float = 0.94
+    chengyin_cap_scope_server: str = "GLOBAL"
+    chengyin_cap_scope_tier: int = 100
+    combat_math_scope_server: str = "GLOBAL"
+    combat_math_scope_tier: int = 100
+    combat_math_validation_status: str = "REPRODUCIBLE_TEST"
+    validated_anchor_scope: str = "GLOBAL_BT19_UP_TO_TIER_100"
+    real_capture_accepted_paths: frozenset[str] = field(default_factory=frozenset)
     pending_params: dict[str, PendingParamStatus] = field(default_factory=dict)
 
     def get_path(self, path_id: str) -> MartialPathSpec | None:
@@ -134,6 +143,92 @@ class RulePack:
             param.validation_status in {"OFFICIAL", "REPRODUCIBLE_TEST"}
             and param.value is not None
         )
+
+    def evaluate_real_paid_recommendation_evidence(
+        self,
+        *,
+        server: str,
+        game_version: str,
+        equipment_tier: int,
+        path_ids: Sequence[str],
+        action_type: FeedbackActionType,
+        uses_five_stats: bool = False,
+        uses_set_bonuses: bool = False,
+    ) -> tuple[bool, tuple[str, ...], tuple[str, ...]]:
+        """Decide whether authoritative RulePack evidence allows real material spending.
+
+        User-supplied JSON flags (synthetic=false / is_synthetic=false) or arbitrary numeric
+        overrides NEVER satisfy this gate; only verified rule scope, verified required rule
+        parameters, and completed real-capture path acceptance unlock real paid recommendations.
+        """
+        del action_type
+        blocking: list[str] = []
+        prompts: list[str] = []
+
+        if self.server.upper() != server.upper() or self.game_version != game_version:
+            blocking.append("BLOCKED_RULE_PACK_VERSION_MISMATCH")
+            prompts.append(
+                f"规则包版本 ({self.server}/{self.game_version}) 与角色目标版本 "
+                f"({server.upper()}/{game_version}) 不匹配，暂停真实材料消耗建议。"
+            )
+
+        if (
+            self.combat_math_scope_server.upper() != server.upper()
+            or self.combat_math_scope_tier < equipment_tier
+            or self.combat_math_validation_status not in {"OFFICIAL", "REPRODUCIBLE_TEST"}
+        ):
+            blocking.append("BLOCKED_UNVERIFIED_COMBAT_MATH_SCOPE")
+            prompts.append(
+                f"当前战斗数学核仅验证至 {self.combat_math_scope_server} "
+                f"<= {self.combat_math_scope_tier} 阶（{self.validated_anchor_scope}），"
+                f"尚未覆盖 {server.upper()} {equipment_tier} 阶，暂停真实材料消耗建议。"
+            )
+
+        if not self.is_param_verified("effective_rate_resistance_cn_115"):
+            blocking.append("BLOCKED_UNVERIFIED_RESISTANCE_R_RULE_010")
+            prompts.append(
+                "规则包中 RULE-010（三率白转黄抗性系数 r）尚未独立实采验证，"
+                "暂停真实材料消耗建议。"
+            )
+
+        if not self.is_param_verified("affix_max_values_115"):
+            blocking.append("BLOCKED_UNVERIFIED_AFFIX_CAPS_RULE_006")
+            prompts.append(
+                "规则包中 RULE-006（115 阶词条满值表与参考数值区间）尚未独立实采验证，"
+                "暂停真实材料消耗建议。"
+            )
+
+        if uses_five_stats and not self.is_param_verified("five_stat_conversion_115"):
+            blocking.append("BLOCKED_MISSING_FIVE_STAT_COEFFICIENTS_RULE_016")
+            prompts.append(
+                "规则包中 RULE-016（115 阶五维换算系数）尚未验证，暂停五维驱动的付费消耗建议。"
+            )
+
+        if uses_set_bonuses and not self.is_param_verified("set_bonuses_115"):
+            blocking.append("BLOCKED_UNVERIFIED_SET_BONUSES_RULE_018")
+            prompts.append(
+                "规则包中 RULE-018（115 阶套装数值）尚未验证，暂停套装驱动的付费消耗建议。"
+            )
+
+        unaccepted_paths: list[str] = []
+        for pid in path_ids:
+            path_spec = self.official_paths.get(pid)
+            if (
+                pid not in self.real_capture_accepted_paths
+                or path_spec is None
+                or path_spec.numeric_validation_status != "verified"
+            ):
+                unaccepted_paths.append(pid)
+        if unaccepted_paths or not path_ids:
+            blocking.append("BLOCKED_PENDING_REAL_DATA_CAPTURE")
+            joined = ", ".join(unaccepted_paths) if unaccepted_paths else "未指定流派"
+            prompts.append(
+                f"目标流派（{joined}）在 {server.upper()} {game_version} / {equipment_tier} 阶的"
+                "实机验收状态为 PENDING_REAL_DATA_CAPTURE，"
+                "未完成实机样本验收前暂停真实材料消耗建议。"
+            )
+
+        return len(blocking) == 0, tuple(dict.fromkeys(blocking)), tuple(dict.fromkeys(prompts))
 
 
 def load_rule_pack(
@@ -192,6 +287,9 @@ def load_rule_pack(
 
     tr_rules = core_doc["transmutation_rules"]
     math_scope = core_doc["combat_math_scope"]
+    math_meta = math_scope["_meta"]
+    chengyin_ref = core_doc["affix_rules"]["chengyin_cap_factor_reference"]
+    chengyin_meta = chengyin_ref["_meta"]
     pending_raw = core_doc.get("pending_numeric_parameters", {})
     pending_params: dict[str, PendingParamStatus] = {}
     for key, entry in pending_raw.items():
@@ -204,6 +302,24 @@ def load_rule_pack(
             pause_policy=str(entry.get("pause_policy", "")),
             measurement_checklist_item=str(entry.get("measurement_checklist_item", "")),
         )
+
+    accepted_paths: set[str] = set()
+    real_capture_raw = core_doc.get("real_capture_acceptance", {})
+    if isinstance(real_capture_raw, dict):
+        for path_key, cap_entry in real_capture_raw.items():
+            if (
+                isinstance(cap_entry, dict)
+                and str(cap_entry.get("status", "")) == "ACCEPTED"
+                and str(cap_entry.get("server", "")).upper() == str(meta["server"]).upper()
+                and str(cap_entry.get("game_version", "")) == str(meta["game_version"])
+                and int(cap_entry.get("tier", 0)) >= int(meta["tier"])
+            ):
+                accepted_paths.add(str(path_key))
+
+    math_tier_raw = math_meta.get("tier", 0)
+    math_tier = int(meta["tier"]) if math_tier_raw == "ALL" else int(math_tier_raw)
+    chengyin_tier_raw = chengyin_meta.get("tier", 0)
+    chengyin_tier = int(meta["tier"]) if chengyin_tier_raw == "ALL" else int(chengyin_tier_raw)
 
     return RulePack(
         server=str(meta["server"]).upper(),
@@ -224,8 +340,13 @@ def load_rule_pack(
             str(k): float(v) for k, v in math_scope["effective_rate_caps"].items()
         },
         multiplier_bounds={str(k): float(v) for k, v in math_scope["multiplier_bounds"].items()},
-        chengyin_cap_factor_reference=float(
-            core_doc["affix_rules"]["chengyin_cap_factor_reference"]["factor"]
-        ),
+        chengyin_cap_factor_reference=float(chengyin_ref["factor"]),
+        chengyin_cap_scope_server=str(chengyin_meta["server"]).upper(),
+        chengyin_cap_scope_tier=chengyin_tier,
+        combat_math_scope_server=str(math_meta["server"]).upper(),
+        combat_math_scope_tier=math_tier,
+        combat_math_validation_status=str(math_meta["validation_status"]),
+        validated_anchor_scope=str(math_scope.get("validated_anchor_scope", "")),
+        real_capture_accepted_paths=frozenset(accepted_paths),
         pending_params=pending_params,
     )

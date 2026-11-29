@@ -71,6 +71,20 @@ SCARCE_IRREVERSIBLE_RESOURCES: frozenset[str] = frozenset(
 
 
 @dataclass(frozen=True)
+class FreeSwapSlotChange:
+    """Single concrete read-only slot change in a zero-cost loadout swap / set switch."""
+
+    slot_key: str
+    current_equipment_id: str | None
+    current_equipment_name: str | None
+    current_selected_set_id: str | None
+    recommended_equipment_id: str
+    recommended_equipment_name: str
+    recommended_selected_set_id: str | None
+    change_kind: str
+
+
+@dataclass(frozen=True)
 class StopLossProofScope:
     """Explicit 5-tuple scope Π required for every stop-loss conclusion."""
 
@@ -170,6 +184,7 @@ class PlanningState:
     )
     exact_combination_limit: int = 50_000
     beam_width: int = 200
+    allow_synthetic_demo: bool = False
 
 
 @dataclass(frozen=True)
@@ -195,3 +210,5 @@ class DecisionPlanOutput:
     pending_verification_reasons: tuple[str, ...]
     summary_lines: tuple[str, ...]
     is_synthetic_model: bool = False
+    free_swap_changes: tuple[FreeSwapSlotChange, ...] = ()
+    resource_budget_breakdown: dict[str, dict[str, Any]] = field(default_factory=dict)
