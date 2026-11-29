@@ -49,6 +49,10 @@ from yanyun_optimizer.domain.ids import (
     parse_utc_timestamp,
     utc_now_iso,
 )
+from yanyun_optimizer.domain.matching import (
+    ImportResolutionAction,
+    compute_import_correction_diff,
+)
 from yanyun_optimizer.domain.models import (
     ActionCostQuote,
     ActionFeedbackReceipt,
@@ -703,6 +707,50 @@ class SqliteCharacterRepository:
         conn = self._connect()
         try:
             return self._get_character_in_conn(conn, character_id)
+        finally:
+            conn.close()
+
+    def list_characters(self) -> tuple[Character, ...]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM characters ORDER BY created_at, character_id;"
+            ).fetchall()
+            return tuple(
+                Character(
+                    character_id=str(row["character_id"]),
+                    name=str(row["name"]),
+                    server=str(row["server"]),
+                    game_version=str(row["game_version"]),
+                    rule_tier=int(row["rule_tier"]),
+                    season_phase=str(row["season_phase"]),
+                    active_loadout_id=row["active_loadout_id"],
+                    state_version=int(row["state_version"]),
+                    created_at=str(row["created_at"]),
+                    updated_at=str(row["updated_at"]),
+                )
+                for row in rows
+            )
+        finally:
+            conn.close()
+
+    def delete_character_cascade(self, character_id: str) -> bool:
+        """Delete a character and all dependent rows atomically (used for demo reset)."""
+        conn = self._connect()
+        try:
+            with immediate_transaction(conn):
+                existing = self._get_character_in_conn(conn, character_id)
+                if existing is None:
+                    return False
+                conn.execute(
+                    "UPDATE characters SET active_loadout_id = NULL WHERE character_id = ?;",
+                    (character_id,),
+                )
+                conn.execute(
+                    "DELETE FROM characters WHERE character_id = ?;",
+                    (character_id,),
+                )
+                return True
         finally:
             conn.close()
 
@@ -2057,6 +2105,241 @@ class SqliteCharacterRepository:
                 )
                 for r in rows
             )
+        finally:
+            conn.close()
+
+    def list_import_records(self, character_id: str) -> tuple[AuditEvent, ...]:
+        """Return confirmed/ignored equipment import audit records (newest first, AC-007)."""
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM audit_events "
+                "WHERE character_id = ? "
+                "AND event_type IN ('EQUIPMENT_IMPORT_CONFIRMED', 'EQUIPMENT_IMPORT_IGNORED') "
+                "ORDER BY created_at DESC, event_id DESC;",
+                (character_id,),
+            ).fetchall()
+            return tuple(
+                AuditEvent(
+                    event_id=str(r["event_id"]),
+                    character_id=str(r["character_id"]),
+                    event_type=str(r["event_type"]),
+                    payload=json.loads(str(r["payload_json"])),
+                    created_at=str(r["created_at"]),
+                )
+                for r in rows
+            )
+        finally:
+            conn.close()
+
+    def confirm_equipment_import(
+        self,
+        *,
+        character_id: str,
+        resolution_action: ImportResolutionAction,
+        equipment: Equipment | None,
+        target_equipment_id: str | None = None,
+        raw_ocr_draft: Mapping[str, Any] | None = None,
+        notes: str = "",
+    ) -> dict[str, Any]:
+        """Atomically commit a user-confirmed equipment import draft (AC-004 ~ AC-007).
+
+        - IGNORE_DUPLICATE: records audit event without modifying equipments or state_version.
+        - CREATE_NEW: allocates fresh UUIDv7 equipment_id (supports identical-affix coexistence).
+        - UPDATE_EXISTING: preserves target_equipment_id, appends equipment_revision history.
+        Persists raw_ocr_draft + field-level correction_diff inside audit_events.
+        """
+        conn = self._connect()
+        now_iso = utc_now_iso()
+        try:
+            with immediate_transaction(conn):
+                char = self._get_character_in_conn(conn, character_id)
+                if char is None:
+                    raise EntityNotFoundError(
+                        code="CHARACTER_NOT_FOUND",
+                        message=f"Character '{character_id}' does not exist.",
+                    )
+
+                if resolution_action == ImportResolutionAction.IGNORE_DUPLICATE:
+                    self._append_audit_event(
+                        conn,
+                        character_id,
+                        "EQUIPMENT_IMPORT_IGNORED",
+                        {
+                            "resolution_action": resolution_action.value,
+                            "target_equipment_id": target_equipment_id,
+                            "raw_ocr_draft": dict(raw_ocr_draft) if raw_ocr_draft else None,
+                            "notes": notes,
+                        },
+                        now_iso,
+                    )
+                    return {
+                        "resolution_action": resolution_action.value,
+                        "equipment_id": target_equipment_id,
+                        "revision_id": None,
+                        "state_version": char.state_version,
+                        "correction_diff": {},
+                        "invalidated_plan_ids": [],
+                    }
+
+                if equipment is None:
+                    raise DomainError(
+                        code="MISSING_EQUIPMENT_PAYLOAD",
+                        message="equipment payload is required for CREATE_NEW or UPDATE_EXISTING.",
+                    )
+                if equipment.character_id != character_id:
+                    raise CrossCharacterOwnershipError(
+                        code="CROSS_CHARACTER_EQUIPMENT_CONFLICT",
+                        message="Equipment character_id does not match target character_id.",
+                    )
+                if equipment.lifecycle_status in {
+                    LifecycleStatus.CONSUMED_AS_MATERIAL,
+                    LifecycleStatus.DISMANTLED,
+                }:
+                    raise InvalidEquipmentLifecycleError(
+                        code="INVALID_IMPORT_LIFECYCLE",
+                        message="Imported equipment cannot start in consumed/dismantled status.",
+                    )
+
+                if resolution_action == ImportResolutionAction.CREATE_NEW:
+                    new_id = new_uuid7()
+                    new_rev = new_uuid7()
+                    to_save = replace(
+                        equipment,
+                        equipment_id=new_id,
+                        revision_id=new_rev,
+                        created_at=now_iso,
+                        updated_at=now_iso,
+                    )
+                    self._upsert_equipment_in_conn(
+                        conn,
+                        to_save,
+                        revision_reason="IMPORT_CREATE_NEW",
+                        previous_revision_id=None,
+                        now_iso=now_iso,
+                    )
+                    saved_eq = to_save
+                else:
+                    if not target_equipment_id:
+                        raise DomainError(
+                            code="MISSING_TARGET_EQUIPMENT_ID",
+                            message="UPDATE_EXISTING requires target_equipment_id.",
+                        )
+                    existing = self._get_equipment_in_conn(conn, target_equipment_id)
+                    if existing is None:
+                        raise EntityNotFoundError(
+                            code="EQUIPMENT_NOT_FOUND",
+                            message=f"Target equipment '{target_equipment_id}' not found.",
+                        )
+                    if existing.character_id != character_id:
+                        raise CrossCharacterOwnershipError(
+                            code="CROSS_CHARACTER_EQUIPMENT_CONFLICT",
+                            message=(
+                                f"Target equipment '{target_equipment_id}' belongs to another "
+                                "character."
+                            ),
+                        )
+                    if existing.lifecycle_status != LifecycleStatus.IN_INVENTORY:
+                        raise InvalidEquipmentLifecycleError(
+                            code="EQUIPMENT_NOT_IN_INVENTORY",
+                            message=(
+                                f"Equipment '{target_equipment_id}' is in lifecycle "
+                                f"'{existing.lifecycle_status.value}' and cannot be updated."
+                            ),
+                        )
+                    merged_unlocked = tuple(
+                        dict.fromkeys((*existing.unlocked_set_ids, *equipment.unlocked_set_ids))
+                    )
+                    new_rev = new_uuid7()
+                    to_save = replace(
+                        equipment,
+                        equipment_id=existing.equipment_id,
+                        revision_id=new_rev,
+                        unlocked_set_ids=merged_unlocked,
+                        transmute_history=existing.transmute_history,
+                        historical_transmuted_stats=existing.historical_transmuted_stats,
+                        historical_transmute_vault=existing.historical_transmute_vault,
+                        is_locked=equipment.is_locked or existing.is_locked,
+                        is_protected=equipment.is_protected or existing.is_protected,
+                        graduated_for_paths=tuple(
+                            dict.fromkeys(
+                                (*existing.graduated_for_paths, *equipment.graduated_for_paths)
+                            )
+                        ),
+                        reserved_for_paths=tuple(
+                            dict.fromkeys(
+                                (*existing.reserved_for_paths, *equipment.reserved_for_paths)
+                            )
+                        ),
+                        created_at=existing.created_at,
+                        updated_at=now_iso,
+                    )
+                    self._upsert_equipment_in_conn(
+                        conn,
+                        to_save,
+                        revision_reason="IMPORT_UPDATE_EXISTING",
+                        previous_revision_id=existing.revision_id,
+                        now_iso=now_iso,
+                    )
+                    saved_eq = to_save
+
+                confirmed_snapshot = {
+                    "name": saved_eq.name,
+                    "slot_type": saved_eq.slot_type.value,
+                    "weapon_subtype": saved_eq.weapon_subtype,
+                    "rarity": saved_eq.rarity.value,
+                    "origin_tier": saved_eq.origin_tier,
+                    "current_tier": saved_eq.current_tier,
+                    "is_chengyin": saved_eq.is_chengyin,
+                    "initial_set_id": saved_eq.initial_set_id,
+                    "unlocked_set_ids": list(saved_eq.unlocked_set_ids),
+                    "tuned_count": saved_eq.tuned_count,
+                    "is_fully_tuned": saved_eq.is_fully_tuned,
+                    "transmute_status": saved_eq.transmute_status.value,
+                    "transmute_history_completeness": saved_eq.transmute_history_completeness.value,
+                    "transmuted_slot_index": saved_eq.transmuted_slot_index,
+                    "cooldown_evidence": saved_eq.cooldown_evidence.value,
+                    "affixes": [
+                        {
+                            "position_kind": a.position_kind.value,
+                            "slot_index": a.slot_index,
+                            "stat_id": a.stat_id,
+                            "value": a.value,
+                            "unit": a.unit,
+                            "is_transmuted": a.is_transmuted,
+                        }
+                        for a in saved_eq.affixes
+                    ],
+                }
+                correction_diff = compute_import_correction_diff(raw_ocr_draft, confirmed_snapshot)
+                new_ver, stale_ids = self._bump_state_version_and_stale_plans(
+                    conn, character_id, now_iso
+                )
+                self._append_audit_event(
+                    conn,
+                    character_id,
+                    "EQUIPMENT_IMPORT_CONFIRMED",
+                    {
+                        "resolution_action": resolution_action.value,
+                        "equipment_id": saved_eq.equipment_id,
+                        "revision_id": saved_eq.revision_id,
+                        "raw_ocr_draft": dict(raw_ocr_draft) if raw_ocr_draft else None,
+                        "confirmed_equipment": confirmed_snapshot,
+                        "correction_diff": correction_diff,
+                        "notes": notes,
+                        "state_version": new_ver,
+                        "invalidated_plan_ids": list(stale_ids),
+                    },
+                    now_iso,
+                )
+                return {
+                    "resolution_action": resolution_action.value,
+                    "equipment_id": saved_eq.equipment_id,
+                    "revision_id": saved_eq.revision_id,
+                    "state_version": new_ver,
+                    "correction_diff": correction_diff,
+                    "invalidated_plan_ids": list(stale_ids),
+                }
         finally:
             conn.close()
 

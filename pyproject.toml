@@ -10,11 +10,19 @@ readme = "README.md"
 license = "MIT"
 requires-python = ">=3.12"
 dependencies = [
+    "fastapi>=0.115.0",
     "jsonschema>=4.23.0",
+    "pillow>=10.0.0",
+    "python-multipart>=0.0.12",
+    "uvicorn>=0.30.0",
 ]
 
 [project.optional-dependencies]
+ocr = [
+    "rapidocr-onnxruntime>=1.2.3; python_version < '3.14'",
+]
 dev = [
+    "httpx>=0.27.0",
     "mypy>=1.13.0",
     "pytest>=8.3.0",
     "ruff>=0.8.0",
@@ -24,6 +32,7 @@ dev = [
 [project.scripts]
 yanyun-validate-rules = "yanyun_optimizer.rules.__main__:main"
 yanyun-cli = "yanyun_optimizer.cli.__main__:main"
+yanyun-web = "yanyun_optimizer.web.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
