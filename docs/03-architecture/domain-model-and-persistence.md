@@ -148,7 +148,7 @@ erDiagram
      - `spent_in_session`（本轮累计实际支出，初始 `0`）；
      - `remaining_budget = max(0, initial_budget - spent_in_session)`（本轮剩余额度）；
      - `overspent_amount = max(0, spent_in_session - initial_budget)`（若玩家实际支出超出本轮额度，如实保留超支差额）。
-   - **单步规划有效可用上限**：对任意受控资源 $r$，规划可用额度恒为
+   - **单步规划有效可用上限**：对任意受控资源 $r$（含材料与素材装备额度 `fodder_equipment`），须存在处于 `ACTIVE` 状态的培养轮次及对应授权条目；规划、预算分项展示与反馈记账共用同一**预算等阶匹配优先级（`resolve_session_budget_cap`）**：**先匹配消耗资源的具体等阶预算（如 `(lvzhun_stone, "115")`），找不到时再匹配同资源的共享 `ALL` 预算（如 `(lvzhun_stone, "ALL")`）**；二者均不存在则判定未授权并暂停对应消耗建议（库存实扣始终记到真实库存等阶条目）。规划可用额度恒为
      $$\text{effective\_available}(r) = \min\big(\max(0, \text{quantity}(r) - \text{safety\_floor}(r)),\; \text{remaining\_budget}(r)\big)$$
    - **跨反馈/刷新/重启持久化与结束条件**：反馈重算、页面刷新、应用重启以及重新生成规划（`POST /plan`）**必须继续读取当前 `ACTIVE` 会话的 `remaining_budget`**，**单纯重规划绝不恢复 `initial_budget`**！仅当玩家显式执行「调整本轮预算」（记录审计事件，保留 `spent_in_session` 并重算剩余额度）或「结束当前轮并开启新一轮会话」（原会话置 `CLOSED` 留档，新会话以新 `initial_budget` 与 `spent_in_session = 0` 启动）时，额度才发生变化。
    - 明确区分 `chuanlv_stone`（传律石，用于承音传律与调律重置）与 `transmute_stone`（转律石，用于首次转律与转律修正）。

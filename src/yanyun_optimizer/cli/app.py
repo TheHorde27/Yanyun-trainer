@@ -23,6 +23,7 @@ from yanyun_optimizer.domain import (
     BaselineMode,
     BaseStatSnapshot,
     Character,
+    ConsumedEquipmentRecord,
     CooldownEvidence,
     CostQuoteSource,
     DecisionPlanRecord,
@@ -31,6 +32,7 @@ from yanyun_optimizer.domain import (
     EquipmentAffix,
     EquipmentMutation,
     FeedbackActionType,
+    LifecycleStatus,
     Loadout,
     LoadoutSlot,
     LoadoutSlotKey,
@@ -682,6 +684,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_fb.add_argument("--tuned-count", type=int, default=None)
     p_fb.add_argument("--is-fully-tuned", action="store_true")
     p_fb.add_argument("--spend", action="append", default=[])
+    p_fb.add_argument("--consume-fodder", action="append", default=[])
     p_fb.add_argument("--session-id", default=None)
     p_fb.add_argument("--out-of-session", action="store_true")
     p_fb.add_argument("--occurred-at", default=None)
@@ -798,6 +801,13 @@ def _dispatch(args: argparse.Namespace) -> int:
                 is_fully_tuned=True if args.is_fully_tuned else None,
             )
         spends = tuple(_parse_spend_arg(s) for s in args.spend)
+        consumed_fodders = tuple(
+            ConsumedEquipmentRecord(
+                equipment_id=str(fid),
+                target_lifecycle=LifecycleStatus.CONSUMED_AS_MATERIAL,
+            )
+            for fid in args.consume_fodder
+        )
         attr_mode = (
             SessionAttributionMode.OUT_OF_SESSION_BACKFILL
             if args.out_of_session
@@ -811,6 +821,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 attribution_mode=attr_mode,
                 target_session_id=args.session_id,
                 target_equipment_mutation=mut,
+                consumed_equipments=consumed_fodders,
                 resource_spends=spends,
                 notes=args.notes,
                 occurred_at=args.occurred_at or utc_now_iso(),

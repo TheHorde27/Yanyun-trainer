@@ -33,6 +33,7 @@ from yanyun_optimizer.domain.models import (
 )
 from yanyun_optimizer.domain.policies import (
     is_eligible_material_candidate,
+    resolve_session_budget_cap,
 )
 from yanyun_optimizer.optimizer.search import (
     SLOT_SEARCH_ORDER,
@@ -101,8 +102,9 @@ def _affix_unit(stat_id: str) -> str:
 def _resolve_resource_budgets(
     balances: Sequence[ResourceBalance],
     active_session: CultivationSession | None,
+    eligible_material_ids: Sequence[str] = (),
 ) -> tuple[dict[str, int], dict[str, dict[str, Any]]]:
-    """Compute stock, safety_floor, and active-session budgets separately per code@tier."""
+    """Compute stock, safety_floor, and active-session budgets via unified specific -> ALL rule."""
     bal_map = {(b.resource_code, b.tier_scope): b for b in balances}
     session_is_active = (
         active_session is not None and active_session.status == SessionStatus.ACTIVE
@@ -115,19 +117,48 @@ def _resolve_resource_budgets(
     effective: dict[str, int] = {}
     breakdown: dict[str, dict[str, Any]] = {}
     for code, tier in sorted(all_keys):
-        bal = bal_map.get((code, tier))
-        if bal is None:
-            bal = bal_map.get((code, "ALL"))
-        stock_qty = bal.quantity if bal is not None else 0
-        safety_floor = bal.safety_floor if bal is not None else 0
-        stock_above_floor = max(0, stock_qty - safety_floor)
-
-        budget_cap: SessionBudgetCap | None = None
-        if session_is_active and active_session is not None:
-            budget_cap = active_session.get_cap(code, tier) or active_session.get_cap(code, "ALL")
+        budget_cap: SessionBudgetCap | None = (
+            resolve_session_budget_cap(active_session, code, tier) if session_is_active else None
+        )
+        if code == "fodder_equipment":
+            stock_qty = len(eligible_material_ids)
+            safety_floor = 0
+            stock_above_floor = stock_qty
+            stock_tier_scope: str | None = "ALL"
+        else:
+            bal = bal_map.get((code, tier))
+            if bal is None and tier != "ALL":
+                bal = bal_map.get((code, "ALL"))
+            if bal is not None:
+                stock_qty = bal.quantity
+                safety_floor = bal.safety_floor
+                stock_above_floor = max(0, stock_qty - safety_floor)
+                stock_tier_scope = bal.tier_scope
+            elif tier == "ALL":
+                # Aggregate stock only across tiers that actually fall back to this shared ALL cap
+                shared_bals = [
+                    b
+                    for (rc, ts), b in bal_map.items()
+                    if rc == code
+                    and ts != "ALL"
+                    and (
+                        not session_is_active
+                        or resolve_session_budget_cap(active_session, rc, ts) == budget_cap
+                    )
+                ]
+                stock_qty = sum(b.quantity for b in shared_bals)
+                safety_floor = sum(b.safety_floor for b in shared_bals)
+                stock_above_floor = sum(max(0, b.quantity - b.safety_floor) for b in shared_bals)
+                stock_tier_scope = "SHARED_TIERS" if shared_bals else None
+            else:
+                stock_qty = 0
+                safety_floor = 0
+                stock_above_floor = 0
+                stock_tier_scope = None
 
         session_authorized = budget_cap is not None
         session_rem = budget_cap.remaining_budget if budget_cap is not None else None
+        matched_budget_scope = budget_cap.tier_scope if budget_cap is not None else None
         eff_avail = min(stock_above_floor, session_rem) if session_rem is not None else 0
 
         key_str = f"{code}@{tier}"
@@ -136,7 +167,9 @@ def _resolve_resource_budgets(
             "stock_quantity": stock_qty,
             "safety_floor": safety_floor,
             "stock_above_floor": stock_above_floor,
+            "stock_tier_scope": stock_tier_scope,
             "session_authorized": session_authorized,
+            "matched_budget_tier_scope": matched_budget_scope,
             "session_remaining_budget": session_rem,
             "effective_available": eff_avail,
         }
@@ -152,36 +185,53 @@ def _check_action_affordability(
     eligible_material_ids: Sequence[str],
     target_equipment_id: str,
 ) -> tuple[bool, tuple[str, ...], tuple[str, ...]]:
-    """Enforce stock/floor and ACTIVE session authorization/budget strictly independently."""
+    """Enforce stock/fodder eligibility and ACTIVE session authorization (specific -> ALL)."""
     bal_map = {(b.resource_code, b.tier_scope): b for b in balances}
     blocking: list[str] = []
     prompts: list[str] = []
     session_is_active = (
         active_session is not None and active_session.status == SessionStatus.ACTIVE
     )
-    has_positive_material_cost = any(
-        req > 0 and code != "fodder_equipment" for code, req in costs.items()
-    )
-    if has_positive_material_cost and not session_is_active:
+    has_positive_cost = any(req > 0 for req in costs.values())
+    if has_positive_cost and not session_is_active:
         blocking.append("BLOCKED_NO_ACTIVE_SESSION")
         prompts.append(
-            "当前没有处于 ACTIVE 状态的本轮培养会话，已暂停付费材料消耗建议；"
-            "请先开启本轮培养会话并设定资源预算上限。"
+            "当前没有处于 ACTIVE 状态的本轮培养会话，已暂停付费材料/素材消耗建议；"
+            "请先开启本轮培养会话并设定资源与素材预算上限。"
         )
 
     for code, required in sorted(costs.items()):
         if required <= 0:
             continue
         if code == "fodder_equipment":
+            # 1) Preserve 8-rule eligible candidate & protected asset check
             available_fodder = [eid for eid in eligible_material_ids if eid != target_equipment_id]
             if len(available_fodder) < required:
                 blocking.append("BLOCKED_INSUFFICIENT_ELIGIBLE_FODDER")
                 prompts.append("可用未受保护素材装备数量不足，已停止推荐消耗素材。")
+            # 2) Independently require ACTIVE session authorization & remaining quota (tier -> ALL)
+            if session_is_active:
+                cap = resolve_session_budget_cap(active_session, "fodder_equipment", tier_scope)
+                if cap is None:
+                    blocking.append(
+                        f"BLOCKED_SESSION_RESOURCE_UNAUTHORIZED:fodder_equipment@{tier_scope}"
+                    )
+                    prompts.append(
+                        f"当前 ACTIVE 培养轮次未授权素材装备（fodder_equipment，等阶范围 "
+                        f"{tier_scope}）的消耗额度，已暂停素材消耗建议。"
+                    )
+                elif cap.remaining_budget < required:
+                    blocking.append("BLOCKED_SESSION_BUDGET_EXHAUSTED:fodder_equipment")
+                    prompts.append(
+                        f"当前培养轮次素材装备（fodder_equipment，匹配范围 {cap.tier_scope}）"
+                        f"剩余额度为 {cap.remaining_budget}，不足本次所需 {required}，"
+                        "已停止推荐消耗素材装备。"
+                    )
             continue
 
         # 1) Stock & safety_floor evaluated independently of session caps
         bal = bal_map.get((code, tier_scope))
-        if bal is None:
+        if bal is None and tier_scope != "ALL":
             bal = bal_map.get((code, "ALL"))
         stock_avail = max(0, bal.quantity - bal.safety_floor) if bal is not None else 0
         if stock_avail < required:
@@ -191,9 +241,9 @@ def _check_action_affordability(
                 f"不足本次所需 {required}。"
             )
 
-        # 2) ACTIVE session authorization & remaining budget evaluated independently
-        if session_is_active and active_session is not None:
-            cap = active_session.get_cap(code, tier_scope) or active_session.get_cap(code, "ALL")
+        # 2) ACTIVE session authorization & remaining budget (specific tier -> ALL)
+        if session_is_active:
+            cap = resolve_session_budget_cap(active_session, code, tier_scope)
             if cap is None:
                 blocking.append(f"BLOCKED_SESSION_RESOURCE_UNAUTHORIZED:{code}@{tier_scope}")
                 prompts.append(
@@ -203,8 +253,8 @@ def _check_action_affordability(
             elif cap.remaining_budget < required:
                 blocking.append(f"BLOCKED_SESSION_BUDGET_EXHAUSTED:{code}")
                 prompts.append(
-                    f"当前培养轮次资源 {code} 剩余预算为 {cap.remaining_budget}，"
-                    f"不足本次所需 {required}，已停止推荐消耗该材料。"
+                    f"当前培养轮次资源 {code}（匹配范围 {cap.tier_scope}）剩余预算为 "
+                    f"{cap.remaining_budget}，不足本次所需 {required}，已停止推荐消耗该材料。"
                 )
 
     return len(blocking) == 0, tuple(dict.fromkeys(blocking)), tuple(dict.fromkeys(prompts))
@@ -566,7 +616,7 @@ def generate_single_step_plan(state: PlanningState) -> DecisionPlanOutput:
 
     # 2. Separated stock/safety_floor vs active-session remaining effective budgets
     remaining_budgets, budget_breakdown = _resolve_resource_budgets(
-        state.resource_balances, state.active_session
+        state.resource_balances, state.active_session, eligible_materials
     )
     is_explicit_synthetic = state.allow_synthetic_demo and state.combat_params.is_synthetic
     unverified_user_params = (not is_explicit_synthetic) and _has_unverified_user_parameters(state)

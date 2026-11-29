@@ -75,6 +75,7 @@ from yanyun_optimizer.domain.policies import (
     evaluate_material_eligibility,
     evaluate_quote_applicability,
     is_eligible_material_candidate,
+    resolve_session_budget_cap,
     validate_loadout_slots,
     validate_quote_binding_invariants,
 )
@@ -145,6 +146,7 @@ __all__ = [
     "is_eligible_material_candidate",
     "new_uuid7",
     "parse_utc_timestamp",
+    "resolve_session_budget_cap",
     "utc_now_iso",
     "validate_loadout_slots",
     "validate_quote_binding_invariants",

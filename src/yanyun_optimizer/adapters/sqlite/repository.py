@@ -2098,7 +2098,11 @@ class SqliteCharacterRepository:
             ):
                 return str(p_row["session_id"])
 
-        if not request.resource_spends:
+        has_fodder_spend = any(
+            c.target_lifecycle == LifecycleStatus.CONSUMED_AS_MATERIAL
+            for c in request.consumed_equipments
+        )
+        if not request.resource_spends and not has_fodder_spend:
             active_row = conn.execute(
                 "SELECT session_id FROM cultivation_sessions "
                 "WHERE character_id = ? AND status = 'ACTIVE';",
@@ -2323,6 +2327,65 @@ class SqliteCharacterRepository:
             updated_at=now_iso,
         )
 
+    def _book_session_cap_spend(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        session_id: str,
+        resource_code: str,
+        tier_scope: str,
+        amount: int,
+        overspent_warnings: list[str],
+    ) -> tuple[str, int, int]:
+        """Book session spend using unified priority: specific tier_scope -> ALL -> overspend row.
+
+        Matches `resolve_session_budget_cap` in domain/policies.py identically for both active
+        and historical sessions while truthfully recording any overspent amount.
+        """
+        cap_row = conn.execute(
+            "SELECT tier_scope, initial_budget, spent_in_session FROM session_budget_caps "
+            "WHERE session_id = ? AND resource_code = ? AND tier_scope = ?;",
+            (session_id, resource_code, tier_scope),
+        ).fetchone()
+        if cap_row is None and tier_scope != "ALL":
+            cap_row = conn.execute(
+                "SELECT tier_scope, initial_budget, spent_in_session FROM session_budget_caps "
+                "WHERE session_id = ? AND resource_code = ? AND tier_scope = 'ALL';",
+                (session_id, resource_code),
+            ).fetchone()
+
+        if cap_row is None:
+            booked_scope = tier_scope
+            initial_budget = 0
+            new_spent = amount
+            conn.execute(
+                "INSERT INTO session_budget_caps "
+                "(session_id, resource_code, tier_scope, initial_budget, spent_in_session) "
+                "VALUES (?, ?, ?, 0, ?);",
+                (session_id, resource_code, booked_scope, new_spent),
+            )
+        else:
+            booked_scope = str(cap_row["tier_scope"])
+            initial_budget = int(cap_row["initial_budget"])
+            new_spent = int(cap_row["spent_in_session"]) + amount
+            conn.execute(
+                "UPDATE session_budget_caps SET spent_in_session = ? "
+                "WHERE session_id = ? AND resource_code = ? AND tier_scope = ?;",
+                (new_spent, session_id, resource_code, booked_scope),
+            )
+
+        if new_spent > initial_budget:
+            scope_detail = (
+                f"{booked_scope} via tier {tier_scope}"
+                if booked_scope != tier_scope
+                else booked_scope
+            )
+            overspent_warnings.append(
+                f"Session '{session_id}' overspent '{resource_code}' ({scope_detail}): "
+                f"spent={new_spent} > initial_budget={initial_budget}."
+            )
+        return booked_scope, initial_budget, new_spent
+
     def submit_action_feedback(
         self,
         request: ActionFeedbackRequest,
@@ -2496,6 +2559,7 @@ class SqliteCharacterRepository:
                     new_eq_rev_id = mutated_eq.revision_id
 
                 # 4. Truthfully record consumed/dismantled equipment (AC-028)
+                overspent_warnings: list[str] = []
                 consumed_ids: list[str] = []
                 detached_refs: list[dict[str, str]] = []
                 for consumed in request.consumed_equipments:
@@ -2567,6 +2631,18 @@ class SqliteCharacterRepository:
                         now_iso=now_iso,
                     )
                     consumed_ids.append(c_eq.equipment_id)
+                    if (
+                        resolved_session_id is not None
+                        and consumed.target_lifecycle == LifecycleStatus.CONSUMED_AS_MATERIAL
+                    ):
+                        self._book_session_cap_spend(
+                            conn,
+                            session_id=resolved_session_id,
+                            resource_code="fodder_equipment",
+                            tier_scope=str(c_eq.current_tier),
+                            amount=1,
+                            overspent_warnings=overspent_warnings,
+                        )
                     if overridden:
                         self._append_audit_event(
                             conn,
@@ -2582,7 +2658,6 @@ class SqliteCharacterRepository:
                         )
 
                 # 5. Deduct actual inventory stock and book spend to resolved session (AC-049/051)
-                overspent_warnings: list[str] = []
                 for spend in request.resource_spends:
                     if spend.amount < 0:
                         raise DomainError(
@@ -2617,45 +2692,14 @@ class SqliteCharacterRepository:
                     )
 
                     if resolved_session_id is not None:
-                        cap_row = conn.execute(
-                            "SELECT initial_budget, spent_in_session FROM session_budget_caps "
-                            "WHERE session_id = ? AND resource_code = ? AND tier_scope = ?;",
-                            (resolved_session_id, spend.resource_code, spend.tier_scope),
-                        ).fetchone()
-                        if cap_row is None:
-                            new_spent = spend.amount
-                            initial_budget = 0
-                            conn.execute(
-                                "INSERT INTO session_budget_caps "
-                                "(session_id, resource_code, tier_scope, "
-                                "initial_budget, spent_in_session) "
-                                "VALUES (?, ?, ?, 0, ?);",
-                                (
-                                    resolved_session_id,
-                                    spend.resource_code,
-                                    spend.tier_scope,
-                                    new_spent,
-                                ),
-                            )
-                        else:
-                            initial_budget = int(cap_row["initial_budget"])
-                            new_spent = int(cap_row["spent_in_session"]) + spend.amount
-                            conn.execute(
-                                "UPDATE session_budget_caps SET spent_in_session = ? "
-                                "WHERE session_id = ? AND resource_code = ? AND tier_scope = ?;",
-                                (
-                                    new_spent,
-                                    resolved_session_id,
-                                    spend.resource_code,
-                                    spend.tier_scope,
-                                ),
-                            )
-                        if new_spent > initial_budget:
-                            overspent_warnings.append(
-                                f"Session '{resolved_session_id}' overspent "
-                                f"'{spend.resource_code}' ({spend.tier_scope}): "
-                                f"spent={new_spent} > initial_budget={initial_budget}."
-                            )
+                        self._book_session_cap_spend(
+                            conn,
+                            session_id=resolved_session_id,
+                            resource_code=spend.resource_code,
+                            tier_scope=spend.tier_scope,
+                            amount=spend.amount,
+                            overspent_warnings=overspent_warnings,
+                        )
 
                 # 6. Bump state_version, mark old plans STALE, write audit & idempotency receipt
                 new_ver, stale_ids = self._bump_state_version_and_stale_plans(

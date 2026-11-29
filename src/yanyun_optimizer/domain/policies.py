@@ -28,6 +28,7 @@ from yanyun_optimizer.domain.models import (
     ActionCostQuote,
     ActionFeedbackRequest,
     Character,
+    CultivationSession,
     Equipment,
     Loadout,
     LoadoutSlot,
@@ -241,6 +242,25 @@ def active_equipped_equipments(
         if eq is not None and eq.lifecycle_status == LifecycleStatus.IN_INVENTORY:
             result.append(eq)
     return tuple(result)
+
+
+def resolve_session_budget_cap(
+    session: CultivationSession | None,
+    resource_code: str,
+    tier_scope: str,
+) -> SessionBudgetCap | None:
+    """Single source of truth for session budget lookup priority: specific tier -> ALL.
+
+    Used uniformly by planning, budget breakdown display, and feedback spend booking.
+    """
+    if session is None:
+        return None
+    exact = session.get_cap(resource_code, tier_scope)
+    if exact is not None:
+        return exact
+    if tier_scope != "ALL":
+        return session.get_cap(resource_code, "ALL")
+    return None
 
 
 def effective_available_resource(
