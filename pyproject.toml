@@ -23,6 +23,7 @@ dev = [
 
 [project.scripts]
 yanyun-validate-rules = "yanyun_optimizer.rules.__main__:main"
+yanyun-cli = "yanyun_optimizer.cli.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

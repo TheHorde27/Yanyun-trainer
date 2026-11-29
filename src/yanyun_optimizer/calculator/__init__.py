@@ -1,1 +1,61 @@
-"""Pure deterministic calculator layer placeholder (scheduled for Sprint 1.3)."""
+"""Pure stdlib deterministic combat calculator and loadout snapshot evaluator."""
+
+from yanyun_optimizer.calculator.combat_math import (
+    clamp_multiplier,
+    compute_affinity_rate,
+    compute_crit_rate,
+    compute_expected_damage_score,
+    compute_four_outcome_weights,
+    compute_penetration_multiplier,
+    compute_precision_rates,
+    infer_resistance_r_from_precision,
+)
+from yanyun_optimizer.calculator.models import (
+    FIVE_STAT_IDS,
+    NON_NEGATIVE_BASE_STATS,
+    RATE_STAT_ALIASES,
+    CombatParameters,
+    DeltaComparisonResult,
+    DerivedBaseResult,
+    EffectivePanel,
+    EvaluationTier,
+    SnapshotEvaluation,
+)
+from yanyun_optimizer.calculator.snapshot import (
+    LEFT_ATTACK_SLOTS,
+    RIGHT_ARMOR_SLOTS,
+    aggregate_loadout_gear_stats,
+    compare_loadouts_delta,
+    derive_base_panel,
+    evaluate_loadout_snapshot,
+    format_set_shape,
+    normalize_affix_stat_and_value,
+)
+
+__all__ = [
+    "FIVE_STAT_IDS",
+    "LEFT_ATTACK_SLOTS",
+    "NON_NEGATIVE_BASE_STATS",
+    "RATE_STAT_ALIASES",
+    "RIGHT_ARMOR_SLOTS",
+    "CombatParameters",
+    "DeltaComparisonResult",
+    "DerivedBaseResult",
+    "EffectivePanel",
+    "EvaluationTier",
+    "SnapshotEvaluation",
+    "aggregate_loadout_gear_stats",
+    "clamp_multiplier",
+    "compare_loadouts_delta",
+    "compute_affinity_rate",
+    "compute_crit_rate",
+    "compute_expected_damage_score",
+    "compute_four_outcome_weights",
+    "compute_penetration_multiplier",
+    "compute_precision_rates",
+    "derive_base_panel",
+    "evaluate_loadout_snapshot",
+    "format_set_shape",
+    "infer_resistance_r_from_precision",
+    "normalize_affix_stat_and_value",
+]

@@ -1,1 +1,21 @@
-"""Pure deterministic loadout optimizer placeholder (scheduled for Sprint 1.3)."""
+"""Pure stdlib exact exhaustive and approximate beam loadout combination optimizer."""
+
+from yanyun_optimizer.optimizer.search import (
+    MONOTONIC_POSITIVE_STATS,
+    NON_MONOTONIC_PRUNE_EQ_STATS,
+    SLOT_SEARCH_ORDER,
+    LoadoutSearchRequest,
+    LoadoutSearchResult,
+    OptimalityGuarantee,
+    optimize_loadout,
+)
+
+__all__ = [
+    "MONOTONIC_POSITIVE_STATS",
+    "NON_MONOTONIC_PRUNE_EQ_STATS",
+    "SLOT_SEARCH_ORDER",
+    "LoadoutSearchRequest",
+    "LoadoutSearchResult",
+    "OptimalityGuarantee",
+    "optimize_loadout",
+]

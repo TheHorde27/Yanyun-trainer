@@ -2,7 +2,7 @@
 
 > 面向《燕云十六声》玩家的 Local-first 开源全流派装备资产管理与资源约束优化平台。
 
-**当前状态**：`Phase 0 v3（dc7e2c3）有条件通过` → `Phase 1 / Sprint 1.1（91fa05d）通过外部复审` → **`Phase 1 / Sprint 1.2 实施完成（待外部复审）`** — 已完成零外部依赖领域核心、统一 8 条素材保护判定、SQLite WAL 持久化与迁移前快照/JSON 备份恢复、持久化本轮预算会话、单步报价实体/修订绑定模型及原子幂等操作反馈（含延迟反馈轮次归属）；**Sprint 1.3（计算/优化/规划）与 Sprint 1.4（OCR/API/UI）须待本轮审核批准后展开，真实游戏材料消耗建议仍以实机样本验收为放行条件。**
+**当前状态**：`Phase 0 v3（dc7e2c3）有条件通过` → `Phase 1 / Sprint 1.1（91fa05d）通过外部复审` → `Phase 1 / Sprint 1.2（3505d84）通过外部复审` → **`Phase 1 / Sprint 1.3 实施完成（待外部复审）`** — 已完成零外部依赖确定性面板快照计算、转律与玩家单步报价门禁、全空间精确/束搜索配装优化、完整状态转移单步资源规划与作用域受限止损，以及可运行的本地手录 CLI 与横刀/会意合成闭环样例；**Sprint 1.4（被动截图 OCR / FastAPI / React UI）须待本轮审核批准后展开，真实游戏材料消耗建议仍以实机样本验收为放行条件（实机样本状态：`PENDING_REAL_DATA_CAPTURE`）。**
 
 ## 项目目标
 
@@ -16,9 +16,9 @@
 - ❌ 孤立的单件固定词条评分器或单纯的 OCR 截图工具；
 - ❌ 必须依赖大模型 API Key 的 AI Agent（AI 仅为后续可选只读增强层）。
 
-## 快速本地运行与校验（Sprint 1.1）
+## 快速本地运行与校验（Sprint 1.1 ~ 1.3）
 
-> 目标生产运行时为 **Python 3.12**（用于 Sprint 1.4 ONNX/RapidOCR 兼容）+ **Node.js 20+**。Sprint 1.1 零 SQLite/FastAPI/OCR/AI 依赖，可在当前本机 Python 虚拟环境独立校验；Windows PowerShell 默认脚本策略受限时请使用 `npm.cmd`。
+> 目标生产运行时为 **Python 3.12**（用于 Sprint 1.4 ONNX/RapidOCR 兼容）+ **Node.js 20+**。Sprint 1.1 ~ 1.3 核心与本地手录 CLI 零 FastAPI/OCR/AI 依赖，可在当前本机 Python 虚拟环境独立运行与校验；Windows PowerShell 默认脚本策略受限时请使用 `npm.cmd`。
 
 ### 1. 安装项目本地依赖（仅安装至 `.venv` 与 `frontend/node_modules`）
 ```powershell
@@ -35,7 +35,28 @@ npm.cmd --prefix frontend install
 .\.venv\Scripts\mypy.exe src tests
 ```
 
-### 3. 前端最小骨架类型检查与生产构建
+### 3. 本地手录 CLI 首次试用与横刀/会意合成闭环演示（Sprint 1.3）
+
+> 说明：以下两条示例文件位于 `examples/synthetic/`，均显式标注 `synthetic: true` 与 `real_sample_status: PENDING_REAL_DATA_CAPTURE`（仅用于验证同一套确定性规划/反馈/重算契约，**不代表已采集完成的真实国服 115 阶数值样本**）。本地试用数据库请存放在仓库外临时目录（如 `$env:TEMP`），严禁将 `.db` 提交至 Git。
+
+**一键运行横刀（`裂石·钧`）与会意（`鸣金·影`）端到端单步规划 → 反馈 → 重算闭环**：
+```powershell
+.\.venv\Scripts\python.exe -m yanyun_optimizer.cli demo-loop --example hengdao --db "$env:TEMP\yanyun_hengdao_demo.db"
+.\.venv\Scripts\python.exe -m yanyun_optimizer.cli demo-loop --example huiyi --db "$env:TEMP\yanyun_huiyi_demo.db"
+```
+
+**分步手动试用（初始化档案 → 生成第 1 步计划 → 录入游戏内实操反馈 → 为新修订补充单步报价 → 重算下一步 → 查看档案状态）**：
+```powershell
+$db = "$env:TEMP\yanyun_manual_trial.db"
+.\.venv\Scripts\python.exe -m yanyun_optimizer.cli init --input examples/synthetic/hengdao_manual_entry.json --db $db
+.\.venv\Scripts\python.exe -m yanyun_optimizer.cli plan --db $db --character-id demo-char-hengdao-001 --params examples/synthetic/hengdao_manual_entry.json
+.\.venv\Scripts\python.exe -m yanyun_optimizer.cli feedback --db $db --character-id demo-char-hengdao-001 --idempotency-key MANUAL_STEP_1 --action-type TUNE_NEXT_SLOT --equipment-id eq-hd-cand-head --add-affix precision_rate:12:percent:3 --tuned-count 3 --spend lvzhun_stone:115:2 --session-id sess-hd-round-1
+.\.venv\Scripts\python.exe -m yanyun_optimizer.cli add-quote --db $db --character-id demo-char-hengdao-001 --equipment-id eq-hd-cand-head --operation TUNE_NEXT_SLOT --slot-index 4 --cost lvzhun_stone:2
+.\.venv\Scripts\python.exe -m yanyun_optimizer.cli plan --db $db --character-id demo-char-hengdao-001 --params examples/synthetic/hengdao_manual_entry.json
+.\.venv\Scripts\python.exe -m yanyun_optimizer.cli status --db $db --character-id demo-char-hengdao-001
+```
+
+### 4. 前端最小骨架类型检查与生产构建
 ```powershell
 npm.cmd --prefix frontend run build
 ```
@@ -45,7 +66,8 @@ npm.cmd --prefix frontend run build
 | 模块 | 文档 | 核心内容 |
 | :--- | :--- | :--- |
 | 研发规范 | [AGENTS.md](./AGENTS.md) | 安全红线、SDD 流程、架构隔离与开源合规守则 |
-| **Sprint 1.2 报告** | [docs/04-planning/sprint-1.2-report.md](./docs/04-planning/sprint-1.2-report.md) | **Sprint 1.2 阶段交付报告：领域模型、SQLite 持久化/快照/备份、原子幂等反馈与验证结果** |
+| **Sprint 1.3 报告** | [docs/04-planning/sprint-1.3-report.md](./docs/04-planning/sprint-1.3-report.md) | **Sprint 1.3 阶段交付报告：确定性面板计算、转律/报价门禁、配装搜索、状态转移规划、本地手录 CLI 与合成闭环验收** |
+| Sprint 1.2 报告（已通过） | [docs/04-planning/sprint-1.2-report.md](./docs/04-planning/sprint-1.2-report.md) | Sprint 1.2 阶段交付与双形态 v1 兼容报告（基线 `3505d84` 已通过外部复审） |
 | Sprint 1.1 报告（已通过） | [docs/04-planning/sprint-1.1-report.md](./docs/04-planning/sprint-1.1-report.md) | Sprint 1.1 阶段交付与复审修复报告（基线 `91fa05d` 已通过外部复审） |
 | v3 复审报告（历史） | [docs/04-planning/phase0-v3-review-report.md](./docs/04-planning/phase0-v3-review-report.md) | Phase 0 第三版复审报告（基线 `dc7e2c3` 已获有条件通过） |
 | v2 复审报告（历史） | [docs/04-planning/phase0-v2-review-report.md](./docs/04-planning/phase0-v2-review-report.md) | Phase 0 第二版复审历史记录 |
