@@ -398,6 +398,12 @@ def run_plan_for_character(
         if params_doc.get("hold_roi_threshold") is not None
         else None
     )
+    fodder_rules_raw = params_doc.get("fodder_allowed_tiers_by_target_tier")
+    fodder_allowed_tiers = (
+        {str(k): tuple(int(t) for t in v) for k, v in fodder_rules_raw.items()}
+        if isinstance(fodder_rules_raw, Mapping)
+        else None
+    )
 
     state = PlanningState(
         character=char,
@@ -419,6 +425,7 @@ def run_plan_for_character(
         horizon_days=horizon_days,
         hold_roi_threshold=hold_thresh,
         allow_synthetic_demo=allow_synthetic_demo,
+        fodder_allowed_tiers_by_target_tier=fodder_allowed_tiers,
     )
     output = generate_single_step_plan(state)
 
@@ -499,9 +506,39 @@ def _parse_affix_arg(raw: str, default_slot_index: int) -> EquipmentAffix:
 
 def _parse_spend_arg(raw: str) -> ResourceSpendItem:
     parts = raw.split(":")
-    if len(parts) != 3:
-        raise ValueError(f"Expected spend as resource_code:tier_scope:amount, got {raw!r}")
-    return ResourceSpendItem(resource_code=parts[0], tier_scope=parts[1], amount=int(parts[2]))
+    if len(parts) == 3:
+        return ResourceSpendItem(
+            resource_code=parts[0],
+            tier_scope=parts[1],
+            amount=int(parts[2]),
+        )
+    if len(parts) == 4 and parts[3]:
+        return ResourceSpendItem(
+            resource_code=parts[0],
+            tier_scope=parts[1],
+            amount=int(parts[2]),
+            budget_tier_scope=parts[3],
+        )
+    raise ValueError(
+        "Expected spend as resource_code:stock_tier_scope:amount[:budget_tier_scope], "
+        f"got {raw!r}"
+    )
+
+
+def _parse_consume_fodder_arg(raw: str) -> ConsumedEquipmentRecord:
+    parts = raw.split(":")
+    if len(parts) == 1 and parts[0]:
+        return ConsumedEquipmentRecord(
+            equipment_id=parts[0],
+            target_lifecycle=LifecycleStatus.CONSUMED_AS_MATERIAL,
+        )
+    if len(parts) == 2 and parts[0] and parts[1]:
+        return ConsumedEquipmentRecord(
+            equipment_id=parts[0],
+            target_lifecycle=LifecycleStatus.CONSUMED_AS_MATERIAL,
+            budget_tier_scope=parts[1],
+        )
+    raise ValueError(f"Expected consume-fodder as equipment_id[:budget_tier_scope], got {raw!r}")
 
 
 def _parse_cost_arg(raw: str) -> tuple[str, int]:
@@ -543,7 +580,14 @@ def run_demo_loop(
     added_affix = _parse_affix_dict(demo_fb["added_affix"])
     new_tuned = int(demo_fb["tuned_count"])
     spends = tuple(
-        ResourceSpendItem(str(s["resource_code"]), str(s["tier_scope"]), int(s["amount"]))
+        ResourceSpendItem(
+            str(s["resource_code"]),
+            str(s["tier_scope"]),
+            int(s["amount"]),
+            budget_tier_scope=(
+                str(s["budget_tier_scope"]) if s.get("budget_tier_scope") is not None else None
+            ),
+        )
         for s in demo_fb.get("resource_spends", ())
     )
     receipt = repo.submit_action_feedback(
@@ -801,13 +845,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 is_fully_tuned=True if args.is_fully_tuned else None,
             )
         spends = tuple(_parse_spend_arg(s) for s in args.spend)
-        consumed_fodders = tuple(
-            ConsumedEquipmentRecord(
-                equipment_id=str(fid),
-                target_lifecycle=LifecycleStatus.CONSUMED_AS_MATERIAL,
-            )
-            for fid in args.consume_fodder
-        )
+        consumed_fodders = tuple(_parse_consume_fodder_arg(fid) for fid in args.consume_fodder)
         attr_mode = (
             SessionAttributionMode.OUT_OF_SESSION_BACKFILL
             if args.out_of_session

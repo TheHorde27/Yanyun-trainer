@@ -16,6 +16,7 @@ from yanyun_optimizer.domain.enums import (
     SlotType,
 )
 from yanyun_optimizer.domain.errors import (
+    BudgetAttributionRequiredError,
     DomainError,
     DuplicateLoadoutEquipmentError,
     EntityNotFoundError,
@@ -28,11 +29,13 @@ from yanyun_optimizer.domain.models import (
     ActionCostQuote,
     ActionFeedbackRequest,
     Character,
+    ConsumedEquipmentRecord,
     CultivationSession,
     Equipment,
     Loadout,
     LoadoutSlot,
     ResourceBalance,
+    ResourceSpendItem,
     SessionBudgetCap,
 )
 
@@ -263,6 +266,136 @@ def resolve_session_budget_cap(
     return None
 
 
+def resolve_feedback_budget_tier_scope(
+    *,
+    resource_code: str,
+    stock_tier_scope: str,
+    operation_tier_scope: str | None,
+    explicit_budget_tier_scope: str | None,
+    existing_cap_scopes: Collection[str],
+) -> str:
+    """Validate and resolve which session budget tier_scope owns a feedback spend.
+
+    Enforces:
+    1. Stock source (`stock_tier_scope`), operation applicable tier (`operation_tier_scope`),
+       and matched budget entry (`budget_tier_scope`) are strictly validated for compatibility.
+    2. Specific tier always takes priority over `ALL` when both exist in the session.
+    3. When `stock_tier_scope == "ALL"` without `operation_tier_scope` or explicit
+       `budget_tier_scope` while specific-tier caps exist in the session, rejects with
+       `BudgetAttributionRequiredError` rather than silently charging another cap or
+       creating an unintended `ALL` overspend row.
+    """
+    cap_set = set(existing_cap_scopes)
+
+    if (
+        stock_tier_scope != "ALL"
+        and operation_tier_scope is not None
+        and stock_tier_scope != operation_tier_scope
+    ):
+        raise DomainError(
+            code="INVALID_BUDGET_ATTRIBUTION_MISMATCH",
+            message=(
+                f"Stock source '{resource_code}@{stock_tier_scope}' does not match "
+                f"operation tier '{operation_tier_scope}'."
+            ),
+            details={
+                "resource_code": resource_code,
+                "stock_tier_scope": stock_tier_scope,
+                "operation_tier_scope": operation_tier_scope,
+            },
+        )
+
+    effective_specific = operation_tier_scope or (
+        stock_tier_scope if stock_tier_scope != "ALL" else None
+    )
+
+    if explicit_budget_tier_scope is not None:
+        if stock_tier_scope != "ALL" and explicit_budget_tier_scope not in {
+            stock_tier_scope,
+            "ALL",
+        }:
+            raise DomainError(
+                code="INVALID_BUDGET_ATTRIBUTION_MISMATCH",
+                message=(
+                    f"Explicit budget_tier_scope '{explicit_budget_tier_scope}' contradicts "
+                    f"stock_tier_scope '{stock_tier_scope}' for '{resource_code}'."
+                ),
+                details={
+                    "resource_code": resource_code,
+                    "stock_tier_scope": stock_tier_scope,
+                    "explicit_budget_tier_scope": explicit_budget_tier_scope,
+                },
+            )
+        if operation_tier_scope is not None and explicit_budget_tier_scope not in {
+            operation_tier_scope,
+            "ALL",
+        }:
+            raise DomainError(
+                code="INVALID_BUDGET_ATTRIBUTION_MISMATCH",
+                message=(
+                    f"Explicit budget_tier_scope '{explicit_budget_tier_scope}' does not match "
+                    f"operation tier '{operation_tier_scope}' for '{resource_code}'."
+                ),
+                details={
+                    "resource_code": resource_code,
+                    "operation_tier_scope": operation_tier_scope,
+                    "explicit_budget_tier_scope": explicit_budget_tier_scope,
+                },
+            )
+        if (
+            explicit_budget_tier_scope == "ALL"
+            and effective_specific is not None
+            and effective_specific in cap_set
+        ):
+            raise DomainError(
+                code="BUDGET_PRIORITY_VIOLATION_SPECIFIC_TIER_EXISTS",
+                message=(
+                    f"Session defines a specific-tier cap '{resource_code}@{effective_specific}' "
+                    "which takes priority over 'ALL'; cannot explicitly charge 'ALL'."
+                ),
+                details={
+                    "resource_code": resource_code,
+                    "specific_tier_scope": effective_specific,
+                    "explicit_budget_tier_scope": explicit_budget_tier_scope,
+                },
+            )
+        if (
+            explicit_budget_tier_scope != "ALL"
+            and explicit_budget_tier_scope not in cap_set
+            and "ALL" in cap_set
+        ):
+            raise DomainError(
+                code="INVALID_BUDGET_ATTRIBUTION_MISMATCH",
+                message=(
+                    f"Session has no specific cap for "
+                    f"'{resource_code}@{explicit_budget_tier_scope}' and routes this spend to "
+                    f"'{resource_code}@ALL'; pass budget_tier_scope='ALL' or omit it."
+                ),
+                details={
+                    "resource_code": resource_code,
+                    "explicit_budget_tier_scope": explicit_budget_tier_scope,
+                    "matched_budget_tier_scope": "ALL",
+                },
+            )
+        return explicit_budget_tier_scope
+
+    if effective_specific is not None:
+        if effective_specific in cap_set:
+            return effective_specific
+        if "ALL" in cap_set:
+            return "ALL"
+        return effective_specific
+
+    specific_caps = sorted(s for s in cap_set if s != "ALL")
+    if specific_caps:
+        raise BudgetAttributionRequiredError(
+            resource_code=resource_code,
+            stock_tier_scope=stock_tier_scope,
+            candidate_budget_scopes=tuple(sorted(cap_set)),
+        )
+    return "ALL"
+
+
 def effective_available_resource(
     balance: ResourceBalance,
     budget_cap: SessionBudgetCap | None,
@@ -360,12 +493,37 @@ def equipment_state_affects_quote_or_preview(existing: Equipment, updated: Equip
     )
 
 
+def canonical_resource_spend_dict(item: ResourceSpendItem) -> dict[str, object]:
+    """Serialize ResourceSpendItem while omitting None budget_tier_scope for v1/v2 compatibility."""
+    d: dict[str, object] = {
+        "resource_code": item.resource_code,
+        "tier_scope": item.tier_scope,
+        "amount": item.amount,
+    }
+    if item.budget_tier_scope is not None:
+        d["budget_tier_scope"] = item.budget_tier_scope
+    return d
+
+
+def canonical_consumed_equipment_dict(item: ConsumedEquipmentRecord) -> dict[str, object]:
+    """Serialize ConsumedEquipmentRecord while omitting None budget_tier_scope for compatibility."""
+    d: dict[str, object] = {
+        "equipment_id": item.equipment_id,
+        "target_lifecycle": item.target_lifecycle,
+        "force_record_protected_consumption": item.force_record_protected_consumption,
+    }
+    if item.budget_tier_scope is not None:
+        d["budget_tier_scope"] = item.budget_tier_scope
+    return d
+
+
 def compute_feedback_fingerprint(request: ActionFeedbackRequest) -> str:
     """Compute a deterministic SHA-256 fingerprint over all substantial feedback fields.
 
     Used to distinguish true idempotent retries (same character + same operation) from
     conflicting idempotency_key reuse by another character or different operation.
-    Preserves exact historical v1/v2 fingerprint compatibility when `append_affixes` is empty.
+    Preserves exact historical v1/v2 fingerprint compatibility when optional newer fields
+    (`append_affixes`, `budget_tier_scope`) are unset.
     """
     mut_dict = (
         asdict(request.target_equipment_mutation)
@@ -382,8 +540,10 @@ def compute_feedback_fingerprint(request: ActionFeedbackRequest) -> str:
         "target_session_id": request.target_session_id,
         "plan_id": request.plan_id,
         "target_equipment_mutation": mut_dict,
-        "consumed_equipments": [asdict(c) for c in request.consumed_equipments],
-        "resource_spends": [asdict(s) for s in request.resource_spends],
+        "consumed_equipments": [
+            canonical_consumed_equipment_dict(c) for c in request.consumed_equipments
+        ],
+        "resource_spends": [canonical_resource_spend_dict(s) for s in request.resource_spends],
     }
     encoded = json.dumps(canonical_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()

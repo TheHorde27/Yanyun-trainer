@@ -124,6 +124,18 @@ class OutcomeScenario:
 
 
 @dataclass(frozen=True)
+class ActionCostAllocation:
+    """Explicit attribution of stock source, operation tier, and matched session budget entry."""
+
+    resource_code: str
+    required_amount: int
+    operation_tier_scope: str
+    stock_tier_scope: str | None
+    matched_budget_tier_scope: str | None
+    eligible_fodder_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class CandidateActionEvaluation:
     """Evaluation of a single candidate free or paid single-step cultivation action."""
 
@@ -139,6 +151,7 @@ class CandidateActionEvaluation:
     cost_quote_id: str | None = None
     cost_source: str | None = None
     costs: dict[str, int] = field(default_factory=dict)
+    cost_allocations: tuple[ActionCostAllocation, ...] = ()
     normalized_cost: float = 0.0
     scarce_stone_cost: int = 0
     representative_delta: float = 0.0
@@ -185,6 +198,7 @@ class PlanningState:
     exact_combination_limit: int = 50_000
     beam_width: int = 200
     allow_synthetic_demo: bool = False
+    fodder_allowed_tiers_by_target_tier: Mapping[str, tuple[int, ...]] | None = None
 
 
 @dataclass(frozen=True)

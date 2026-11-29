@@ -310,11 +310,17 @@ class AuditEvent:
 
 @dataclass(frozen=True)
 class ResourceSpendItem:
-    """Single resource consumed during an actual in-game action."""
+    """Single resource consumed during an actual in-game action.
+
+    `tier_scope` identifies the real inventory stock bucket deducted; optional
+    `budget_tier_scope` explicitly binds the target session budget entry (e.g. spending
+    `lvzhun_stone@ALL` stock while charging `lvzhun_stone@115` session budget).
+    """
 
     resource_code: str
     tier_scope: str
     amount: int
+    budget_tier_scope: str | None = None
 
 
 @dataclass(frozen=True)
@@ -351,6 +357,7 @@ class ConsumedEquipmentRecord:
     equipment_id: str
     target_lifecycle: LifecycleStatus
     force_record_protected_consumption: bool = False
+    budget_tier_scope: str | None = None
 
 
 @dataclass(frozen=True)

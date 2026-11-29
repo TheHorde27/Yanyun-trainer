@@ -71,11 +71,13 @@ from yanyun_optimizer.domain.models import (
     VaultStatEntry,
 )
 from yanyun_optimizer.domain.policies import (
+    canonical_resource_spend_dict,
     check_protected_consumption,
     compute_feedback_fingerprint,
     equipment_state_affects_quote_or_preview,
     evaluate_quote_applicability,
     is_eligible_material_candidate,
+    resolve_feedback_budget_tier_scope,
     validate_loadout_slots,
     validate_quote_binding_invariants,
 )
@@ -2183,8 +2185,16 @@ class SqliteCharacterRepository:
             payload = json.loads(str(a_row["payload_json"]))
             if payload.get("feedback_id") == cached_receipt.feedback_id:
                 if "resource_spends" in payload:
-                    spends_ok = payload["resource_spends"] == [
-                        asdict(s) for s in request.resource_spends
+                    stored_spends = [
+                        {
+                            k: v
+                            for k, v in item.items()
+                            if not (k == "budget_tier_scope" and v is None)
+                        }
+                        for item in payload["resource_spends"]
+                    ]
+                    spends_ok = stored_spends == [
+                        canonical_resource_spend_dict(s) for s in request.resource_spends
                     ]
                 break
 
@@ -2333,29 +2343,35 @@ class SqliteCharacterRepository:
         *,
         session_id: str,
         resource_code: str,
-        tier_scope: str,
+        stock_tier_scope: str,
+        operation_tier_scope: str | None,
+        explicit_budget_tier_scope: str | None,
         amount: int,
         overspent_warnings: list[str],
     ) -> tuple[str, int, int]:
-        """Book session spend using unified priority: specific tier_scope -> ALL -> overspend row.
+        """Validate & book session spend separating stock source, op tier, and budget entry.
 
-        Matches `resolve_session_budget_cap` in domain/policies.py identically for both active
-        and historical sessions while truthfully recording any overspent amount.
+        Delegates attribution rules & priority (`specific -> ALL`) to
+        `resolve_feedback_budget_tier_scope` in domain/policies.py so planning and feedback
+        share a single source of truth.
         """
-        cap_row = conn.execute(
+        cap_rows = conn.execute(
             "SELECT tier_scope, initial_budget, spent_in_session FROM session_budget_caps "
-            "WHERE session_id = ? AND resource_code = ? AND tier_scope = ?;",
-            (session_id, resource_code, tier_scope),
-        ).fetchone()
-        if cap_row is None and tier_scope != "ALL":
-            cap_row = conn.execute(
-                "SELECT tier_scope, initial_budget, spent_in_session FROM session_budget_caps "
-                "WHERE session_id = ? AND resource_code = ? AND tier_scope = 'ALL';",
-                (session_id, resource_code),
-            ).fetchone()
+            "WHERE session_id = ? AND resource_code = ?;",
+            (session_id, resource_code),
+        ).fetchall()
+        caps_by_scope = {str(r["tier_scope"]): r for r in cap_rows}
 
+        booked_scope = resolve_feedback_budget_tier_scope(
+            resource_code=resource_code,
+            stock_tier_scope=stock_tier_scope,
+            operation_tier_scope=operation_tier_scope,
+            explicit_budget_tier_scope=explicit_budget_tier_scope,
+            existing_cap_scopes=caps_by_scope.keys(),
+        )
+
+        cap_row = caps_by_scope.get(booked_scope)
         if cap_row is None:
-            booked_scope = tier_scope
             initial_budget = 0
             new_spent = amount
             conn.execute(
@@ -2365,7 +2381,6 @@ class SqliteCharacterRepository:
                 (session_id, resource_code, booked_scope, new_spent),
             )
         else:
-            booked_scope = str(cap_row["tier_scope"])
             initial_budget = int(cap_row["initial_budget"])
             new_spent = int(cap_row["spent_in_session"]) + amount
             conn.execute(
@@ -2375,9 +2390,10 @@ class SqliteCharacterRepository:
             )
 
         if new_spent > initial_budget:
+            ref_scope = operation_tier_scope or stock_tier_scope
             scope_detail = (
-                f"{booked_scope} via tier {tier_scope}"
-                if booked_scope != tier_scope
+                f"{booked_scope} via tier {ref_scope}"
+                if booked_scope != ref_scope
                 else booked_scope
             )
             overspent_warnings.append(
@@ -2456,6 +2472,7 @@ class SqliteCharacterRepository:
                 # 3. Apply target equipment mutation with delayed/stale conflict guards
                 updated_eq_id: str | None = None
                 new_eq_rev_id: str | None = None
+                target_operation_tier_scope: str | None = None
                 if request.target_equipment_mutation is not None:
                     mut = request.target_equipment_mutation
                     target_eq = self._get_equipment_in_conn(conn, mut.equipment_id)
@@ -2472,6 +2489,7 @@ class SqliteCharacterRepository:
                                 f"character '{request.character_id}'."
                             ),
                         )
+                    target_operation_tier_scope = str(target_eq.current_tier)
                     if target_eq.lifecycle_status in {
                         LifecycleStatus.DISMANTLED,
                         LifecycleStatus.CONSUMED_AS_MATERIAL,
@@ -2560,6 +2578,7 @@ class SqliteCharacterRepository:
 
                 # 4. Truthfully record consumed/dismantled equipment (AC-028)
                 overspent_warnings: list[str] = []
+                booked_budget_entries: list[dict[str, Any]] = []
                 consumed_ids: list[str] = []
                 detached_refs: list[dict[str, str]] = []
                 for consumed in request.consumed_equipments:
@@ -2635,13 +2654,26 @@ class SqliteCharacterRepository:
                         resolved_session_id is not None
                         and consumed.target_lifecycle == LifecycleStatus.CONSUMED_AS_MATERIAL
                     ):
-                        self._book_session_cap_spend(
+                        fodder_actual_tier = str(c_eq.current_tier)
+                        booked_scope, _, _ = self._book_session_cap_spend(
                             conn,
                             session_id=resolved_session_id,
                             resource_code="fodder_equipment",
-                            tier_scope=str(c_eq.current_tier),
+                            stock_tier_scope=fodder_actual_tier,
+                            operation_tier_scope=fodder_actual_tier,
+                            explicit_budget_tier_scope=consumed.budget_tier_scope,
                             amount=1,
                             overspent_warnings=overspent_warnings,
+                        )
+                        booked_budget_entries.append(
+                            {
+                                "resource_code": "fodder_equipment",
+                                "equipment_id": c_eq.equipment_id,
+                                "stock_tier_scope": fodder_actual_tier,
+                                "operation_tier_scope": fodder_actual_tier,
+                                "booked_budget_tier_scope": booked_scope,
+                                "amount": 1,
+                            }
                         )
                     if overridden:
                         self._append_audit_event(
@@ -2692,13 +2724,24 @@ class SqliteCharacterRepository:
                     )
 
                     if resolved_session_id is not None:
-                        self._book_session_cap_spend(
+                        booked_scope, _, _ = self._book_session_cap_spend(
                             conn,
                             session_id=resolved_session_id,
                             resource_code=spend.resource_code,
-                            tier_scope=spend.tier_scope,
+                            stock_tier_scope=spend.tier_scope,
+                            operation_tier_scope=target_operation_tier_scope,
+                            explicit_budget_tier_scope=spend.budget_tier_scope,
                             amount=spend.amount,
                             overspent_warnings=overspent_warnings,
+                        )
+                        booked_budget_entries.append(
+                            {
+                                "resource_code": spend.resource_code,
+                                "stock_tier_scope": spend.tier_scope,
+                                "operation_tier_scope": target_operation_tier_scope,
+                                "booked_budget_tier_scope": booked_scope,
+                                "amount": spend.amount,
+                            }
                         )
 
                 # 6. Bump state_version, mark old plans STALE, write audit & idempotency receipt
@@ -2734,7 +2777,10 @@ class SqliteCharacterRepository:
                         "attribution_mode": request.attribution_mode.value,
                         "updated_equipment_id": updated_eq_id,
                         "consumed_equipment_ids": consumed_ids,
-                        "resource_spends": [asdict(s) for s in request.resource_spends],
+                        "resource_spends": [
+                            canonical_resource_spend_dict(s) for s in request.resource_spends
+                        ],
+                        "booked_budget_entries": booked_budget_entries,
                         "overspent_warnings": overspent_warnings,
                         "new_state_version": new_ver,
                         "invalidated_plan_ids": list(stale_ids),

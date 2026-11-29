@@ -83,6 +83,37 @@ class SessionAttributionRequiredError(DomainError):
         self.active_session_id = active_session_id
 
 
+class BudgetAttributionRequiredError(DomainError):
+    """Raised when a spend cannot unambiguously determine which session budget entry owns it."""
+
+    def __init__(
+        self,
+        *,
+        resource_code: str,
+        stock_tier_scope: str,
+        candidate_budget_scopes: tuple[str, ...],
+        message: str | None = None,
+    ) -> None:
+        msg = message or (
+            f"Cannot unambiguously determine which session budget entry owns spend for "
+            f"'{resource_code}' (stock_tier_scope='{stock_tier_scope}'); session defines "
+            f"budget scopes {list(candidate_budget_scopes)}. Specify explicit budget_tier_scope "
+            "or bind the feedback to a target equipment."
+        )
+        super().__init__(
+            code="BUDGET_ATTRIBUTION_REQUIRED",
+            message=msg,
+            details={
+                "resource_code": resource_code,
+                "stock_tier_scope": stock_tier_scope,
+                "candidate_budget_scopes": list(candidate_budget_scopes),
+            },
+        )
+        self.resource_code = resource_code
+        self.stock_tier_scope = stock_tier_scope
+        self.candidate_budget_scopes = candidate_budget_scopes
+
+
 class InsufficientResourceStockError(DomainError):
     """Raised when actual spend exceeds locally recorded inventory quantity."""
 

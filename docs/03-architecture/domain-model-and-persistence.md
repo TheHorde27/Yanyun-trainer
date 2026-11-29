@@ -148,8 +148,14 @@ erDiagram
      - `spent_in_session`（本轮累计实际支出，初始 `0`）；
      - `remaining_budget = max(0, initial_budget - spent_in_session)`（本轮剩余额度）；
      - `overspent_amount = max(0, spent_in_session - initial_budget)`（若玩家实际支出超出本轮额度，如实保留超支差额）。
-   - **单步规划有效可用上限**：对任意受控资源 $r$（含材料与素材装备额度 `fodder_equipment`），须存在处于 `ACTIVE` 状态的培养轮次及对应授权条目；规划、预算分项展示与反馈记账共用同一**预算等阶匹配优先级（`resolve_session_budget_cap`）**：**先匹配消耗资源的具体等阶预算（如 `(lvzhun_stone, "115")`），找不到时再匹配同资源的共享 `ALL` 预算（如 `(lvzhun_stone, "ALL")`）**；二者均不存在则判定未授权并暂停对应消耗建议（库存实扣始终记到真实库存等阶条目）。规划可用额度恒为
-     $$\text{effective\_available}(r) = \min\big(\max(0, \text{quantity}(r) - \text{safety\_floor}(r)),\; \text{remaining\_budget}(r)\big)$$
+   - **单步规划有效可用上限与三口径拆分**：对任意受控资源 $r$（含材料与素材装备额度 `fodder_equipment`），须存在处于 `ACTIVE` 状态的培养轮次及对应授权条目；规划、预算分项展示与反馈记账严格区分并校对三个独立口径：
+     1. **库存来源（`stock_tier_scope`）**：真实扣减的本地库存桶（材料可取操作等阶库存或通用 `ALL` 库存；素材装备取具体未受保护素材的**实际 `current_tier`**）；
+     2. **操作适用等阶（`operation_tier_scope`）**：目标培养装备当前等阶（如 `115`）；
+     3. **最终匹配预算条目（`matched_budget_tier_scope`）**：共用同一优先级（`resolve_session_budget_cap` / `resolve_feedback_budget_tier_scope`）：**先匹配适用等阶的具体预算（材料按操作等阶、素材装备按实际素材等阶，如 `115` 或 `110`），找不到时再匹配同资源的共享 `ALL` 预算**；二者均不存在则判定未授权并暂停对应消耗建议。
+     - 规划结果（JSON 与文本）显式输出 `cost_allocations`（含 `operation_tier_scope`、`stock_tier_scope`、`matched_budget_tier_scope` 及具体候选 `eligible_fodder_ids`）；
+     - 对 `fodder_equipment`，规划器须从**符合该操作等阶规则且通过 8 条资产保护契约的具体素材**中按其**实际 `current_tier`** 匹配本轮额度；若规则尚不能证实跨阶素材可用（如 115 阶目标仅有 110 阶素材且生产规则未证实跨阶可用），必须以 `BLOCKED_FODDER_OPERATION_RULE_UNVERIFIED` 暂停建议（真实非合成规划忽略未核验用户 JSON 覆写）；
+     - 规划可用额度恒为
+       $$\text{effective\_available}(r) = \min\big(\max(0, \text{quantity}(r) - \text{safety\_floor}(r)),\; \text{remaining\_budget}(r)\big)$$
    - **跨反馈/刷新/重启持久化与结束条件**：反馈重算、页面刷新、应用重启以及重新生成规划（`POST /plan`）**必须继续读取当前 `ACTIVE` 会话的 `remaining_budget`**，**单纯重规划绝不恢复 `initial_budget`**！仅当玩家显式执行「调整本轮预算」（记录审计事件，保留 `spent_in_session` 并重算剩余额度）或「结束当前轮并开启新一轮会话」（原会话置 `CLOSED` 留档，新会话以新 `initial_budget` 与 `spent_in_session = 0` 启动）时，额度才发生变化。
    - 明确区分 `chuanlv_stone`（传律石，用于承音传律与调律重置）与 `transmute_stone`（转律石，用于首次转律与转律修正）。
 
@@ -166,8 +172,8 @@ erDiagram
   1. 幂等查重与冲突校验：按上述重试/冲突语义处理；
   2. **延迟反馈轮次归属与装备顺序冲突校验**：实际支出按该操作实际发生时所属的 `target_session_id` 入账，而非一律记入当前最新 `ACTIVE` 轮次——例如在 A 轮完成调律、开启 B 轮后才补录该笔反馈时，仓库库存只扣减一次，支出记入 A 轮（更新 A 轮累计实耗与审计记录），**B 轮初始/已耗/剩余额度完全不变**；若系统无法自动确定操作归属轮次，**必须暂停提交并由玩家显式指定归属轮次**（A 轮 / B 轮 / 轮次外历史补录）。若同一装备**已录入更新的确认反馈**，后续补录的旧反馈**严禁覆盖当前已确认的新词条**（或携带过期 `expected_equipment_revision_id` / 回退调律进度）：可证明归属与顺序且不覆写现态的历史仅记账补录按规格入账，发生状态冲突时抛出 `EquipmentStateConflictError` 并全事务回滚，确保库存、装备与预算零部分更新；
   3. 更新装备状态（含玩家偏离建议改养其他装备、或二次强确认 `force_record_protected_consumption=true` 后如实记录受保护装备消耗并摘除配装引用）；
-  4. 按游戏内真实消耗扣减 `resource_balances.quantity`（若本地库存登记偏低导致余额不足，返回需先校对真实库存的警示，绝不静默写成负库存）；
-  5. **同步累加目标归属会话 `target_session_id` 的 `session_budget_caps.spent_in_session += actual_spent`**（无论玩家按建议操作还是偏离建议自选操作，均如实记入所属轮次支出）；若该轮次 `spent_in_session > initial_budget`，**如实记账**（`remaining_budget = 0`、`overspent_amount = spent_in_session - initial_budget`），输出超额提示，若为当前 `ACTIVE` 轮次则在后续重算中**立即停止推荐继续消耗该材料**；
+  4. 按游戏内真实消耗扣减 `resource_balances.quantity`（按 `spend.tier_scope` 从真实库存来源桶扣减，如 `ALL` 库存从 `ALL` 扣减；若本地库存登记偏低导致余额不足，返回需先校对真实库存的警示，绝不静默写成负库存）；
+  5. **校验归属并同步累加目标归属会话 `target_session_id` 的 `session_budget_caps.spent_in_session += actual_spent`**（通过 `resolve_feedback_budget_tier_scope` 校验库存来源、操作等阶与可选显式 `budget_tier_scope` 归属一致：如 115 阶操作从 `ALL` 库存扣材时须扣 `115` 预算条目、素材消耗按被消耗装备的实际 `current_tier` 匹配并校验、禁止用错等阶或显式 `ALL` 绕过已存在的具体等阶预算；若 `ALL` 库存回填既未绑定目标装备也未显式指定预算等阶且会话存在具体等阶预算，强制抛出 `BudgetAttributionRequiredError` 拒绝静默错扣）；若该轮次 `spent_in_session > initial_budget`，**如实记账**（`remaining_budget = 0`、`overspent_amount = spent_in_session - initial_budget`），输出超额提示，若为当前 `ACTIVE` 轮次则在后续重算中**立即停止推荐继续消耗该材料**；
   6. 写入 `equipment_revisions` 与 `audit_events`，并递增 `characters.state_version += 1`（自动将旧 `DecisionPlan` 标为 `STALE`）。
 
 ---

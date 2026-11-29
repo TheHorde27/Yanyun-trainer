@@ -49,6 +49,7 @@ from yanyun_optimizer.planner.gating import (
 from yanyun_optimizer.planner.models import (
     DEFAULT_HOLD_ROI_THRESHOLDS,
     SCARCE_IRREVERSIBLE_RESOURCES,
+    ActionCostAllocation,
     CandidateActionEvaluation,
     DecisionPlanOutput,
     FreeSwapSlotChange,
@@ -102,7 +103,7 @@ def _affix_unit(stat_id: str) -> str:
 def _resolve_resource_budgets(
     balances: Sequence[ResourceBalance],
     active_session: CultivationSession | None,
-    eligible_material_ids: Sequence[str] = (),
+    eligible_material_equipments: Sequence[Equipment] = (),
 ) -> tuple[dict[str, int], dict[str, dict[str, Any]]]:
     """Compute stock, safety_floor, and active-session budgets via unified specific -> ALL rule."""
     bal_map = {(b.resource_code, b.tier_scope): b for b in balances}
@@ -121,14 +122,41 @@ def _resolve_resource_budgets(
             resolve_session_budget_cap(active_session, code, tier) if session_is_active else None
         )
         if code == "fodder_equipment":
-            stock_qty = len(eligible_material_ids)
+            if tier != "ALL":
+                matched_fodders = [
+                    eq for eq in eligible_material_equipments if str(eq.current_tier) == tier
+                ]
+                stock_qty = len(matched_fodders)
+                stock_tier_scope: str | None = tier
+            else:
+                matched_fodders = [
+                    eq
+                    for eq in eligible_material_equipments
+                    if (
+                        not session_is_active
+                        or resolve_session_budget_cap(
+                            active_session, "fodder_equipment", str(eq.current_tier)
+                        )
+                        == budget_cap
+                    )
+                ]
+                stock_qty = len(matched_fodders)
+                stock_tier_scope = "SHARED_TIERS" if matched_fodders else None
             safety_floor = 0
             stock_above_floor = stock_qty
-            stock_tier_scope: str | None = "ALL"
         else:
-            bal = bal_map.get((code, tier))
-            if bal is None and tier != "ALL":
-                bal = bal_map.get((code, "ALL"))
+            exact_bal = bal_map.get((code, tier))
+            all_bal = bal_map.get((code, "ALL")) if tier != "ALL" else None
+            bal: ResourceBalance | None
+            if exact_bal is not None and all_bal is not None:
+                bal = (
+                    exact_bal
+                    if max(0, exact_bal.quantity - exact_bal.safety_floor)
+                    >= max(0, all_bal.quantity - all_bal.safety_floor)
+                    else all_bal
+                )
+            else:
+                bal = exact_bal if exact_bal is not None else all_bal
             if bal is not None:
                 stock_qty = bal.quantity
                 safety_floor = bal.safety_floor
@@ -183,12 +211,21 @@ def _check_action_affordability(
     balances: Sequence[ResourceBalance],
     active_session: CultivationSession | None,
     eligible_material_ids: Sequence[str],
+    equipments_by_id: Mapping[str, Equipment],
     target_equipment_id: str,
-) -> tuple[bool, tuple[str, ...], tuple[str, ...]]:
-    """Enforce stock/fodder eligibility and ACTIVE session authorization (specific -> ALL)."""
+    fodder_allowed_tiers_by_target_tier: Mapping[str, Sequence[int]] | None = None,
+) -> tuple[bool, tuple[str, ...], tuple[str, ...], tuple[ActionCostAllocation, ...]]:
+    """Enforce stock/fodder eligibility, operation tier rules, and ACTIVE session attribution.
+
+    - Distinguishes stock source (`stock_tier_scope`), operation applicable tier
+      (`operation_tier_scope`), and matched session budget entry (`matched_budget_tier_scope`).
+    - For `fodder_equipment`, filters concrete unprotected fodders by confirmed operation tier
+      rules and matches session budgets strictly by each concrete fodder's actual `current_tier`.
+    """
     bal_map = {(b.resource_code, b.tier_scope): b for b in balances}
     blocking: list[str] = []
     prompts: list[str] = []
+    allocations: list[ActionCostAllocation] = []
     session_is_active = (
         active_session is not None and active_session.status == SessionStatus.ACTIVE
     )
@@ -204,15 +241,153 @@ def _check_action_affordability(
         if required <= 0:
             continue
         if code == "fodder_equipment":
-            # 1) Preserve 8-rule eligible candidate & protected asset check
-            available_fodder = [eid for eid in eligible_material_ids if eid != target_equipment_id]
-            if len(available_fodder) < required:
-                blocking.append("BLOCKED_INSUFFICIENT_ELIGIBLE_FODDER")
-                prompts.append("可用未受保护素材装备数量不足，已停止推荐消耗素材。")
-            # 2) Independently require ACTIVE session authorization & remaining quota (tier -> ALL)
-            if session_is_active:
-                cap = resolve_session_budget_cap(active_session, "fodder_equipment", tier_scope)
-                if cap is None:
+            # 1) Concrete unprotected eligible fodder candidates (8-rule protection contract)
+            unprotected_fodders = [
+                equipments_by_id[eid]
+                for eid in eligible_material_ids
+                if eid != target_equipment_id and eid in equipments_by_id
+            ]
+            target_tier_int = int(tier_scope)
+            if (
+                fodder_allowed_tiers_by_target_tier is not None
+                and tier_scope in fodder_allowed_tiers_by_target_tier
+            ):
+                allowed_tiers = {int(t) for t in fodder_allowed_tiers_by_target_tier[tier_scope]}
+            else:
+                allowed_tiers = {target_tier_int}
+
+            compatible_fodders = [
+                f for f in unprotected_fodders if f.current_tier in allowed_tiers
+            ]
+            unconfirmed_cross_tier = [
+                f for f in unprotected_fodders if f.current_tier not in allowed_tiers
+            ]
+
+            if len(compatible_fodders) < required:
+                if len(compatible_fodders) + len(unconfirmed_cross_tier) >= required:
+                    cross_tiers = sorted({str(f.current_tier) for f in unconfirmed_cross_tier})
+                    blocking.append("BLOCKED_FODDER_OPERATION_RULE_UNVERIFIED")
+                    prompts.append(
+                        f"目标装备等阶为 {tier_scope}，当前仅有等阶 {', '.join(cross_tiers)} 的"
+                        "未受保护素材；当前规则尚未证实该操作可跨阶消耗对应等阶素材，"
+                        "已暂停素材消耗建议。"
+                    )
+                else:
+                    blocking.append("BLOCKED_INSUFFICIENT_ELIGIBLE_FODDER")
+                    prompts.append("可用未受保护素材装备数量不足，已停止推荐消耗素材。")
+
+            # 2) Match ACTIVE session fodder budget strictly by ACTUAL fodder equipment tier
+            if not session_is_active:
+                allocations.append(
+                    ActionCostAllocation(
+                        resource_code="fodder_equipment",
+                        required_amount=required,
+                        operation_tier_scope=tier_scope,
+                        stock_tier_scope=(
+                            str(compatible_fodders[0].current_tier)
+                            if compatible_fodders
+                            else None
+                        ),
+                        matched_budget_tier_scope=None,
+                        eligible_fodder_ids=tuple(f.equipment_id for f in compatible_fodders),
+                    )
+                )
+                continue
+
+            if compatible_fodders:
+                tiers_present = sorted(
+                    {str(f.current_tier) for f in compatible_fodders},
+                    key=lambda ts: (0 if ts == tier_scope else 1, -int(ts), ts),
+                )
+                cap_rem_tracker: dict[str, int] = {}
+                selected_by_pair: dict[tuple[str, str], list[Equipment]] = {}
+                all_ids_by_tier: dict[str, tuple[str, ...]] = {
+                    ft: tuple(
+                        f.equipment_id for f in compatible_fodders if str(f.current_tier) == ft
+                    )
+                    for ft in tiers_present
+                }
+                total_selected = 0
+                unauthorized_tiers: list[str] = []
+                authorized_exhausted = False
+                diag_caps_by_tier: dict[str, SessionBudgetCap | None] = {}
+
+                for f_tier in tiers_present:
+                    cap = resolve_session_budget_cap(active_session, "fodder_equipment", f_tier)
+                    diag_caps_by_tier[f_tier] = cap
+                    if cap is None:
+                        unauthorized_tiers.append(f_tier)
+                        continue
+                    if cap.tier_scope not in cap_rem_tracker:
+                        cap_rem_tracker[cap.tier_scope] = cap.remaining_budget
+                    avail_in_cap = cap_rem_tracker[cap.tier_scope]
+                    tier_items = [f for f in compatible_fodders if str(f.current_tier) == f_tier]
+                    need_more = required - total_selected
+                    possible_from_tier = min(len(tier_items), need_more)
+                    take_n = min(possible_from_tier, avail_in_cap)
+                    if take_n > 0:
+                        selected_by_pair.setdefault((f_tier, cap.tier_scope), []).extend(
+                            tier_items[:take_n]
+                        )
+                        cap_rem_tracker[cap.tier_scope] -= take_n
+                        total_selected += take_n
+                    if possible_from_tier > 0 and avail_in_cap < possible_from_tier:
+                        authorized_exhausted = True
+
+                if total_selected >= required:
+                    for (f_tier, cap_scope), picked in selected_by_pair.items():
+                        allocations.append(
+                            ActionCostAllocation(
+                                resource_code="fodder_equipment",
+                                required_amount=len(picked),
+                                operation_tier_scope=tier_scope,
+                                stock_tier_scope=f_tier,
+                                matched_budget_tier_scope=cap_scope,
+                                eligible_fodder_ids=all_ids_by_tier[f_tier],
+                            )
+                        )
+                else:
+                    if authorized_exhausted:
+                        blocking.append("BLOCKED_SESSION_BUDGET_EXHAUSTED:fodder_equipment")
+                        prompts.append(
+                            f"当前培养轮次已授权素材装备（fodder_equipment）剩余额度不足 "
+                            f"{required} 件（已匹配 {total_selected} 件），已停止推荐消耗素材。"
+                        )
+                    if unauthorized_tiers:
+                        for ut in sorted(unauthorized_tiers):
+                            blocking.append(
+                                f"BLOCKED_SESSION_RESOURCE_UNAUTHORIZED:fodder_equipment@{ut}"
+                            )
+                            prompts.append(
+                                f"当前 ACTIVE 培养轮次未授权实际素材等阶 fodder_equipment@{ut} "
+                                f"（目标操作等阶 {tier_scope}），已暂停素材消耗建议。"
+                            )
+                    for f_tier in tiers_present:
+                        diag_cap = diag_caps_by_tier[f_tier]
+                        allocations.append(
+                            ActionCostAllocation(
+                                resource_code="fodder_equipment",
+                                required_amount=required,
+                                operation_tier_scope=tier_scope,
+                                stock_tier_scope=f_tier,
+                                matched_budget_tier_scope=(
+                                    diag_cap.tier_scope if diag_cap is not None else None
+                                ),
+                                eligible_fodder_ids=all_ids_by_tier[f_tier],
+                            )
+                        )
+            else:
+                cap_target = resolve_session_budget_cap(
+                    active_session, "fodder_equipment", tier_scope
+                )
+                if cap_target is not None and cap_target.remaining_budget < required:
+                    blocking.append("BLOCKED_SESSION_BUDGET_EXHAUSTED:fodder_equipment")
+                    prompts.append(
+                        f"当前培养轮次素材装备（匹配预算 {cap_target.tier_scope}）"
+                        f"剩余额度为 {cap_target.remaining_budget}，不足本次所需 {required}，"
+                        "已停止推荐消耗素材装备。"
+                    )
+                elif cap_target is None and not unconfirmed_cross_tier:
                     blocking.append(
                         f"BLOCKED_SESSION_RESOURCE_UNAUTHORIZED:fodder_equipment@{tier_scope}"
                     )
@@ -220,44 +395,81 @@ def _check_action_affordability(
                         f"当前 ACTIVE 培养轮次未授权素材装备（fodder_equipment，等阶范围 "
                         f"{tier_scope}）的消耗额度，已暂停素材消耗建议。"
                     )
-                elif cap.remaining_budget < required:
-                    blocking.append("BLOCKED_SESSION_BUDGET_EXHAUSTED:fodder_equipment")
-                    prompts.append(
-                        f"当前培养轮次素材装备（fodder_equipment，匹配范围 {cap.tier_scope}）"
-                        f"剩余额度为 {cap.remaining_budget}，不足本次所需 {required}，"
-                        "已停止推荐消耗素材装备。"
+                allocations.append(
+                    ActionCostAllocation(
+                        resource_code="fodder_equipment",
+                        required_amount=required,
+                        operation_tier_scope=tier_scope,
+                        stock_tier_scope=None,
+                        matched_budget_tier_scope=(
+                            cap_target.tier_scope if cap_target is not None else None
+                        ),
+                        eligible_fodder_ids=(),
                     )
+                )
             continue
 
-        # 1) Stock & safety_floor evaluated independently of session caps
-        bal = bal_map.get((code, tier_scope))
-        if bal is None and tier_scope != "ALL":
-            bal = bal_map.get((code, "ALL"))
+        # 1) Stock & safety_floor evaluated independently of session caps (prefer tier -> ALL)
+        exact_bal = bal_map.get((code, tier_scope))
+        all_bal = bal_map.get((code, "ALL")) if tier_scope != "ALL" else None
+        exact_avail = (
+            max(0, exact_bal.quantity - exact_bal.safety_floor) if exact_bal is not None else -1
+        )
+        all_avail = (
+            max(0, all_bal.quantity - all_bal.safety_floor) if all_bal is not None else -1
+        )
+        bal: ResourceBalance | None
+        if exact_bal is not None and exact_avail >= required:
+            bal = exact_bal
+        elif all_bal is not None and all_avail >= required:
+            bal = all_bal
+        else:
+            bal = exact_bal if exact_bal is not None else all_bal
+
+        stock_tier_scope = bal.tier_scope if bal is not None else None
         stock_avail = max(0, bal.quantity - bal.safety_floor) if bal is not None else 0
         if stock_avail < required:
             blocking.append(f"BLOCKED_SAFETY_FLOOR_OR_STOCK:{code}")
             prompts.append(
-                f"资源 {code}（等阶 {tier_scope}）高于最低保留线的可用库存为 {stock_avail}，"
-                f"不足本次所需 {required}。"
+                f"资源 {code}（操作等阶 {tier_scope}，库存来源 {stock_tier_scope or '无'}）"
+                f"高于最低保留线的可用库存为 {stock_avail}，不足本次所需 {required}。"
             )
 
-        # 2) ACTIVE session authorization & remaining budget (specific tier -> ALL)
+        # 2) ACTIVE session authorization & remaining budget (specific operation tier -> ALL)
+        matched_budget_scope: str | None = None
         if session_is_active:
             cap = resolve_session_budget_cap(active_session, code, tier_scope)
             if cap is None:
                 blocking.append(f"BLOCKED_SESSION_RESOURCE_UNAUTHORIZED:{code}@{tier_scope}")
                 prompts.append(
-                    f"当前 ACTIVE 培养轮次未授权资源 {code}（等阶范围 {tier_scope}）的消耗预算，"
+                    f"当前 ACTIVE 培养轮次未授权资源 {code}（操作等阶 {tier_scope}）的消耗预算，"
                     "已暂停对应付费建议。"
                 )
-            elif cap.remaining_budget < required:
-                blocking.append(f"BLOCKED_SESSION_BUDGET_EXHAUSTED:{code}")
-                prompts.append(
-                    f"当前培养轮次资源 {code}（匹配范围 {cap.tier_scope}）剩余预算为 "
-                    f"{cap.remaining_budget}，不足本次所需 {required}，已停止推荐消耗该材料。"
-                )
+            else:
+                matched_budget_scope = cap.tier_scope
+                if cap.remaining_budget < required:
+                    blocking.append(f"BLOCKED_SESSION_BUDGET_EXHAUSTED:{code}")
+                    prompts.append(
+                        f"当前培养轮次资源 {code}（匹配预算 {cap.tier_scope}）剩余预算为 "
+                        f"{cap.remaining_budget}，不足本次所需 {required}，已停止推荐消耗该材料。"
+                    )
 
-    return len(blocking) == 0, tuple(dict.fromkeys(blocking)), tuple(dict.fromkeys(prompts))
+        allocations.append(
+            ActionCostAllocation(
+                resource_code=code,
+                required_amount=required,
+                operation_tier_scope=tier_scope,
+                stock_tier_scope=stock_tier_scope,
+                matched_budget_tier_scope=matched_budget_scope,
+            )
+        )
+
+    return (
+        len(blocking) == 0,
+        tuple(dict.fromkeys(blocking)),
+        tuple(dict.fromkeys(prompts)),
+        tuple(allocations),
+    )
 
 
 def _has_unverified_user_parameters(state: PlanningState) -> bool:
@@ -608,19 +820,25 @@ def generate_single_step_plan(state: PlanningState) -> DecisionPlanOutput:
         for slot in ld.slots:
             refs_by_eq.setdefault(slot.equipment_id, []).append(ld.loadout_id)
 
-    eligible_materials = tuple(
-        eq.equipment_id
+    eligible_material_eqs = tuple(
+        eq
         for eq in sorted(state.equipments, key=lambda item: item.equipment_id)
         if is_eligible_material_candidate(eq, refs_by_eq.get(eq.equipment_id, ()))
     )
+    eligible_materials = tuple(eq.equipment_id for eq in eligible_material_eqs)
 
     # 2. Separated stock/safety_floor vs active-session remaining effective budgets
     remaining_budgets, budget_breakdown = _resolve_resource_budgets(
-        state.resource_balances, state.active_session, eligible_materials
+        state.resource_balances, state.active_session, eligible_material_eqs
     )
     is_explicit_synthetic = state.allow_synthetic_demo and state.combat_params.is_synthetic
     unverified_user_params = (not is_explicit_synthetic) and _has_unverified_user_parameters(state)
     monotonic_stats = _monotonic_stats_for_state(state)
+    # Cross-tier fodder override from user JSON is only honored in explicit synthetic demo mode
+    # until real-game cross-tier fodder rules are verified in the production RulePack.
+    effective_fodder_allowed_tiers = (
+        state.fodder_allowed_tiers_by_target_tier if is_explicit_synthetic else None
+    )
 
     # 3. Baseline snapshot evaluation across all target loadouts
     baseline_evals: dict[str, SnapshotEvaluation] = {}
@@ -781,14 +999,22 @@ def generate_single_step_plan(state: PlanningState) -> DecisionPlanOutput:
                     prompts.append(q_res.verification_prompt)
 
             costs = dict(q_res.quote.costs) if q_res.quote is not None else {}
+            cost_allocations: tuple[ActionCostAllocation, ...] = ()
             if q_res.ok:
-                afford_ok, afford_blocks, afford_prompts = _check_action_affordability(
+                (
+                    afford_ok,
+                    afford_blocks,
+                    afford_prompts,
+                    cost_allocations,
+                ) = _check_action_affordability(
                     costs,
                     tier_scope=tier_scope,
                     balances=state.resource_balances,
                     active_session=state.active_session,
                     eligible_material_ids=eligible_materials,
+                    equipments_by_id=equipments_by_id,
                     target_equipment_id=eq.equipment_id,
+                    fodder_allowed_tiers_by_target_tier=effective_fodder_allowed_tiers,
                 )
                 if not afford_ok:
                     blocking.extend(afford_blocks)
@@ -871,6 +1097,7 @@ def generate_single_step_plan(state: PlanningState) -> DecisionPlanOutput:
                         cost_quote_id=q_res.quote.quote_id if q_res.quote else None,
                         cost_source=q_res.quote.source.value if q_res.quote else None,
                         costs=costs,
+                        cost_allocations=cost_allocations,
                         stop_loss_verdict=sl_verdict,
                     )
                 )
@@ -962,6 +1189,7 @@ def generate_single_step_plan(state: PlanningState) -> DecisionPlanOutput:
                             cost_quote_id=q_res.quote.quote_id if q_res.quote else None,
                             cost_source=q_res.quote.source.value if q_res.quote else None,
                             costs=costs,
+                            cost_allocations=cost_allocations,
                             normalized_cost=norm_cost,
                             scarce_stone_cost=scarce,
                             representative_delta=rep_delta,
@@ -1060,14 +1288,22 @@ def generate_single_step_plan(state: PlanningState) -> DecisionPlanOutput:
                     prompts.append(q_res.verification_prompt)
 
             costs = dict(q_res.quote.costs) if q_res.quote is not None else {}
+            cost_allocations = ()
             if q_res.ok:
-                afford_ok, afford_blocks, afford_prompts = _check_action_affordability(
+                (
+                    afford_ok,
+                    afford_blocks,
+                    afford_prompts,
+                    cost_allocations,
+                ) = _check_action_affordability(
                     costs,
                     tier_scope=tier_scope,
                     balances=state.resource_balances,
                     active_session=state.active_session,
                     eligible_material_ids=eligible_materials,
+                    equipments_by_id=equipments_by_id,
                     target_equipment_id=eq.equipment_id,
+                    fodder_allowed_tiers_by_target_tier=effective_fodder_allowed_tiers,
                 )
                 if not afford_ok:
                     blocking.extend(afford_blocks)
@@ -1153,6 +1389,7 @@ def generate_single_step_plan(state: PlanningState) -> DecisionPlanOutput:
                         cost_quote_id=q_res.quote.quote_id if q_res.quote else None,
                         cost_source=q_res.quote.source.value if q_res.quote else None,
                         costs=costs,
+                        cost_allocations=cost_allocations,
                         transmute_assessment=tr_assessment,
                         stop_loss_verdict=tr_sl_verdict,
                     )
@@ -1246,6 +1483,7 @@ def generate_single_step_plan(state: PlanningState) -> DecisionPlanOutput:
                             cost_quote_id=q_res.quote.quote_id if q_res.quote else None,
                             cost_source=q_res.quote.source.value if q_res.quote else None,
                             costs=costs,
+                            cost_allocations=cost_allocations,
                             normalized_cost=norm_cost,
                             scarce_stone_cost=scarce,
                             representative_delta=rep_delta,
@@ -1326,6 +1564,30 @@ def generate_single_step_plan(state: PlanningState) -> DecisionPlanOutput:
             f"【花多少】{best_paid.costs}（来源={best_paid.cost_source}，报价ID={best_paid.cost_quote_id}，"
             f"绑定修订={best_paid.target_equipment_revision_id}）。"
         )
+        if best_paid.cost_allocations:
+            alloc_parts: list[str] = []
+            for al in best_paid.cost_allocations:
+                stock_desc = (
+                    f"{al.resource_code}@{al.stock_tier_scope}"
+                    if al.stock_tier_scope is not None
+                    else "无库存"
+                )
+                budget_desc = (
+                    f"{al.resource_code}@{al.matched_budget_tier_scope}"
+                    if al.matched_budget_tier_scope is not None
+                    else "未授权"
+                )
+                fodder_hint = (
+                    f"，可选素材={list(al.eligible_fodder_ids[:3])}"
+                    if al.eligible_fodder_ids
+                    else ""
+                )
+                alloc_parts.append(
+                    f"{al.resource_code}×{al.required_amount}"
+                    f"[操作等阶={al.operation_tier_scope}，实扣库存={stock_desc}，"
+                    f"匹配预算={budget_desc}{fodder_hint}]"
+                )
+            summary_lines.append(f"【扣减与预算归属】{'；'.join(alloc_parts)}。")
         summary_lines.append(
             f"【情景区间】代表收益({state.risk_profile.value})={best_paid.representative_delta:+.2f}，"
             f"最差={best_paid.worst_delta:+.2f} / 中位={best_paid.median_delta:+.2f} / "
