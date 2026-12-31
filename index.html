@@ -1,0 +1,817 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>lsx-sim — -zsh</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='5' fill='%23262a31'/%3E%3Cpath d='M6 8l8 8-8 8M16 24h10' fill='none' stroke='%2355b4e4' stroke-width='3'/%3E%3C/svg%3E">
+<style>
+:root{
+ color-scheme:dark;
+ --bg-outer:#1a1d23; --bg-titlebar:#343840; --bg:#262a31;
+ --bg-panel:#2b3038; --bg-inset:#1f2329; --bg-hover:#333945;
+ --bg-active:#273849; --bg-active-hover:#2f465c;
+ --border:#383e4a; --border-strong:#4c5464;
+ --ink:#d5d9e0; --ink-bright:#f0f3f7; --muted:#8e96a4; --dim:#5e6675;
+ --pink:#df6b7a; --blue:#55b4e4; --olive:#b4be69; --mint:#6ed3c8;
+ --orange:#e5994b; --red:#e06c75;
+ --mono:"JetBrains Mono","Cascadia Mono","SF Mono",Menlo,Consolas,"Microsoft YaHei UI","PingFang SC",monospace;
+}
+*{box-sizing:border-box;min-width:0;scrollbar-width:thin;scrollbar-color:var(--border-strong) var(--bg-inset)}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg-outer);color:var(--ink);font:13px/1.6 var(--mono);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+h2,h3,p{margin:0}
+h2{font-size:15px;color:var(--ink-bright)}
+h3{font-size:13.5px;color:var(--mint)}
+p{margin:8px 0}
+small,.muted,.note{font-size:12px;color:var(--muted)}
+strong,.green{color:var(--mint)}
+a,a.note,.link,.on .glyph{color:var(--blue);text-underline-offset:3px}
+button,select,input,kbd{font:inherit;max-width:100%;color:inherit;border:1px solid var(--border-strong);border-radius:2px;background:var(--bg-inset);padding:4px 10px;accent-color:var(--blue)}
+button{background:var(--bg-panel);cursor:pointer}
+button:disabled{opacity:.5;cursor:default}
+button:not(:disabled):hover{background:var(--bg-hover);border-color:var(--muted);color:var(--ink-bright)}
+:focus-visible{outline:1px solid var(--blue);outline-offset:1px}
+button.link{display:inline-flex;align-items:center;gap:5px;padding:0;border:none;background:transparent}
+button.link:not(:disabled):hover{background:transparent;color:var(--blue);text-decoration:underline}
+.primary,button.on,.seq .on,.overview .current{background:var(--bg-active);color:var(--ink-bright);border-color:var(--blue)}
+.primary:not(:disabled):hover,button.on:not(:disabled):hover{background:var(--bg-active-hover);border-color:var(--blue);color:var(--ink-bright)}
+.row,.spread,.tabs,.lesson,nav,.prompt,.segments,.seq,.pips,.progress{display:flex;align-items:center;gap:8px}
+.row,.spread,.tabs,.prompt{flex-wrap:wrap}
+.spread,.prompt{justify-content:space-between}
+
+/* Window and two-sided prompt */
+.terminal{max-width:1180px;width:calc(100% - 40px);margin:28px auto;border:1px solid var(--border);border-radius:8px;background:var(--bg);box-shadow:0 18px 48px rgba(0,0,0,.45)}
+.titlebar{position:relative;text-align:center;background:var(--bg-titlebar);height:30px;font:12px/30px var(--mono);color:#bdc3cd;border-radius:7px 7px 0 0}
+.lights{display:flex;gap:7px;position:absolute;left:12px;top:9px}
+.lights i{width:11px;height:11px;border-radius:50%;background:#ff5f56}
+.lights i:nth-child(2){background:#ffbd2e}
+.lights i:last-child{background:#27c93f}
+.prompt{padding:12px 16px 0;row-gap:5px}
+.segments{gap:0;color:#1b1f26;font-weight:bold;white-space:nowrap}
+.segments>*{line-height:26px;padding:0 20px 0 10px;clip-path:polygon(0 0,calc(100% - 10px) 0,100% 50%,calc(100% - 10px) 100%,0 100%)}
+.left>*+*{margin-left:-10px;padding-left:20px}
+.left b{background:var(--pink);z-index:2}
+.left span{background:var(--blue);z-index:1}
+#branch{background:var(--olive);z-index:auto}
+.right{margin-left:auto}
+.right>*{clip-path:polygon(10px 0,100% 0,100% 100%,10px 100%,0 50%);padding:0 10px 0 20px}
+.right span{background:#14171c;color:var(--ink);padding-right:20px;font-weight:normal}
+.right b,.tick{color:var(--olive)}
+#bind{margin-left:-10px;background:#e6e8ec;color:#1b1f26;border:none;border-radius:0;font-weight:bold}
+#bind:hover,#bind:focus-visible{text-decoration:underline;background:white}
+nav{padding:8px 16px;gap:4px;flex-wrap:wrap;border-bottom:1px solid var(--border)}
+nav:before{content:'$';color:var(--olive);margin-right:4px}
+nav button{background:transparent;border-color:transparent;color:var(--muted);padding:2px 9px}
+nav button.on{color:var(--blue)}
+.cursor{width:7px;height:14px;background:var(--orange);margin-left:5px}
+.hero{min-height:32px;padding:5px 16px;background:var(--bg-inset);border-bottom:1px solid var(--border)}
+#weapons{gap:18px}
+#weapons .link{color:var(--mint)}
+footer{border-top:1px solid var(--border);background:var(--bg-inset);padding:8px 16px;border-radius:0 0 7px 7px}
+main{padding:16px}
+main>p:last-child{margin:12px 0 0}
+.grid,.catalog,.lab,.pad,.list,.form-grid,.form-copy,.quiz-grid,.overview,.hudtop{display:grid;gap:12px}
+.grid,.catalog,.lab{align-items:start;grid-template-columns:230px minmax(0,1fr)}
+.panel,dialog{padding:16px;border-radius:2px;background:var(--bg-panel);border:1px solid var(--border)}
+.sidehead{padding:0 6px 8px}
+.lesson{width:100%;padding:7px 9px;background:transparent;border:0;border-left:2px solid transparent;text-align:left;margin-bottom:2px;gap:12px}
+.lesson b,.log small{display:block}
+.glyph{color:var(--muted)}
+.tick{margin-left:auto}
+.rule{height:1px;background:var(--border-strong);margin:12px 0}
+.cap,.tip b,.mark{color:var(--orange)}
+.heading{margin-top:7px}
+.tip{margin:10px 0;padding:7px 10px;border-left:2px solid var(--orange);background:var(--bg-inset)}
+.mainbtn{font-weight:bold;padding:6px 12px}
+.mainbtn,.keybtn{touch-action:manipulation}
+.progress{gap:4px}
+.progress i{width:20px;height:3px;background:var(--border-strong)}
+.progress i.on{background:var(--blue)}
+kbd{display:inline-block;text-align:center;line-height:19px;padding:0 5px;margin-right:4px;color:var(--ink-bright);min-width:22px}
+.choice,.tabs button{padding:3px 8px}
+.title{margin-bottom:10px}
+.catalog{grid-template-columns:250px minmax(0,1fr);margin-top:12px}
+.list,.overview{gap:4px;max-height:62vh;overflow:auto;padding:2px}
+.entry{display:flex;justify-content:space-between;align-items:center}
+.detail{position:sticky;top:10px}
+.detail h3,.notes h3,.form-copy h3{margin:14px 0 6px}
+.detail h3:before,.notes h3:before,.form-copy h3:before{content:':: ';color:var(--dim)}
+.notes{max-width:940px;margin:auto}
+.notes h2:before{content:'CHANGELOG  ';color:var(--blue)}
+.notes>a{display:block;margin:6px 0}
+.tui-table{width:100%;border-collapse:collapse;margin:10px 0;background:var(--bg-inset);border:1px solid var(--border);font-size:12.5px}
+.tui-table th,.tui-table td{padding:6px 10px;border-bottom:1px solid var(--border);text-align:left}
+.tui-table thead th{background:var(--bg-panel);color:var(--muted);border-bottom-color:var(--border-strong);font-weight:bold}
+h4{margin:13px 0 6px;font-size:13px;color:var(--ink-bright)}
+h4:before{content:'> ';color:var(--blue)}
+.tui-table .num-col,.tui-table th:last-child,.tui-table td:last-child{text-align:right;white-space:nowrap;width:1%}
+.tui-table tbody tr:last-child td{border-bottom:0}
+.tui-table tbody tr:hover{background:var(--bg-hover)}
+.val-gain{color:var(--mint)}
+.val-high{color:var(--olive);font-weight:bold}
+.val-zero{color:var(--dim)}
+.val-muted{color:var(--muted)}
+.tui-list{margin:6px 0 8px;padding-left:18px}
+.tui-list li{margin:3px 0}
+.form-copy,.quiz-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}
+.form-grid{grid-template-columns:repeat(4,minmax(0,1fr));margin:12px 0}
+.form-card{text-align:left;padding:9px 12px}
+.form-card b{display:block;font-size:14px;color:var(--ink-bright);margin:3px 0}
+.form-card span{color:var(--blue)}
+.form-card:nth-child(n+3) span{color:var(--mint)}
+
+/* Resources and practice */
+.hud,.arena,.log{background:var(--bg-inset);border:1px solid var(--border);border-radius:2px;padding:10px 12px}
+.hud{margin:12px 0}
+.hudtop{grid-template-columns:1.6fr 1fr 1fr}
+.stat+.stat{padding-left:12px;border-left:1px solid var(--border)}
+.stat .spread>span{white-space:nowrap}
+.num{color:var(--ink-bright);font-weight:bold}
+.bar{position:relative;margin-top:8px;height:9px;background:var(--border)}
+.bar:after{content:'';position:absolute;inset:0 auto 0 50%;width:1px;background:var(--bg-inset)}
+.fill{height:100%;background:var(--blue)}
+.full .fill,.lit.square{background:var(--olive)}
+.sky .fill{background:var(--mint)}
+.pips{margin-top:7px;gap:6px}
+.pip{width:11px;height:11px;border:1px solid var(--border-strong)}
+.lit{background:var(--orange);border-color:transparent}
+.hud .row{margin-top:9px;gap:5px}
+.wpn{color:var(--blue);margin-right:5px}
+.wpn.staff{color:var(--mint)}
+.pill,.seq span{display:inline-block;padding:1px 6px;border:1px solid var(--border-strong);border-radius:2px;font-size:12px}
+#aside .pill{color:var(--olive)}
+.used{color:var(--dim);text-decoration:line-through;border-color:var(--border)}
+.lab{grid-template-columns:minmax(0,1fr) 330px;margin-top:12px}
+.pad{grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}
+.keybtn{padding:6px 3px}
+.keybtn kbd{display:block;width:fit-content;margin:0 auto 3px}
+.events{margin:9px 0;gap:5px}
+.events button{padding:3px 7px}
+.arena{text-align:center;color:var(--muted);border:1px dashed var(--border-strong);cursor:crosshair;user-select:none}
+.flash{color:var(--red)}
+.flash:not(:empty){margin-top:8px}
+.seq{gap:4px;flex-wrap:wrap;margin-top:8px}
+.lab aside h3:before{content:'tail -f · ';color:var(--muted)}
+.log{margin-top:8px;max-height:290px;overflow:auto;padding:6px 10px}
+.log div{padding:5px 0}
+.log div+div{border-top:1px solid var(--border)}
+dialog{width:min(94%,540px);max-height:90vh;color:var(--ink);border-color:var(--border-strong)}
+dialog::backdrop{background:rgba(12,15,20,.72)}
+dialog .spread{margin:8px 0}
+input[type=number]{width:88px}
+.overview{max-height:57vh;margin-top:10px}
+.overview button{text-align:left}
+@media(max-width:1030px){
+ .stat .spread{display:grid;gap:0}
+ .panel{padding:12px}
+ .terminal{width:calc(100% - 24px);margin:12px auto}
+}
+@media(max-width:900px){
+ .lab{grid-template-columns:minmax(0,1fr)}
+ .form-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .grid{grid-template-columns:200px minmax(0,1fr)}
+ .lesson{gap:7px;padding-inline:5px}
+ .hudtop{gap:6px}
+ .stat+.stat{padding-left:6px}
+}
+@media(max-width:720px){
+ .terminal{width:100%;margin:0;border:0;border-radius:0}
+ .titlebar,footer{border-radius:0}
+ .prompt,nav,.hero,footer{padding-inline:9px}
+ .segments{font-size:12px}
+ nav{gap:2px}
+ nav button{padding:3px 5px}
+ .hero{gap:3px}
+ main{padding:10px}
+ .grid,.catalog,.form-copy{grid-template-columns:minmax(0,1fr)}
+ .form-copy{gap:0}
+ .lessonlist{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:2px}
+ .lesson{display:block;text-align:center;padding:4px 0;font-size:12px}
+ .lesson small,.tick,.desk,.entry small{display:none}
+ .list{grid-template-columns:repeat(2,minmax(0,1fr));max-height:155px}
+ .detail{position:static}
+ .pad{grid-template-columns:repeat(3,minmax(0,1fr))}
+ .hud{padding:8px}
+ .hudtop{grid-template-columns:1.2fr 1fr 1fr;font-size:12px}
+ .form-grid,.quiz-grid,.tabs{gap:5px}
+ .form-card{padding:7px}
+ .form-card span{font-size:12px}
+}
+@media(max-width:400px){
+ .tui-table th,.tui-table td{padding:5px 7px}
+ .titlebar{font-size:11px;padding-left:34px}
+ nav{font-size:12px;gap:1px}
+ nav button{padding-inline:3px}
+ .panel,dialog{padding:9px}
+ .hudtop{gap:4px}
+ .stat+.stat{padding-left:4px}
+ .tabs button{padding-inline:5px}
+ .form-card span .glyph{display:none}
+}
+</style></head>
+<body>
+<div class="terminal">
+<header>
+ <div class="titlebar"><span class="lights" aria-hidden="true"><i></i><i></i><i></i></span>lsx-sim — -zsh — 120×30</div>
+ <div class="prompt">
+  <div class="segments left"><b>&gt;_</b><span>~/lsx-sim</span><span id="branch"></span></div>
+  <div class="segments right"><span><b>✓</b> pve-solo</span><button id="bind" aria-label="键位设置">keys · 键位</button></div>
+ </div>
+ <nav id="nav"></nav>
+</header>
+<section class="hero spread" id="hero">
+ <div class="row"><span class="muted">$ ls weapons/</span>横刀 / 盘龙棍 · 攒龙威 → 免蓄爆发</div>
+ <div class="row" id="weapons"><button class="link" data-doc="刀武学技">苍江忽渺/</button><button class="link" data-doc="棍武学技">九衢龙见/</button></div>
+</section>
+<main id="main" class="wrap"></main>
+<footer class="wrap spread muted"><span>非官方教学模拟 · 国服非止戈 · 首领与副本</span><button class="link" data-page="3">12 月更新与模拟条件　↗</button></footer>
+</div>
+<dialog id="dialog"></dialog>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+function ico(k){
+ const glyph={刀:'01',棍:'02',云:'03',换:'04',星:'05',转:'↺',书:'§'};
+ return `<span class="glyph" aria-hidden="true">${glyph[k]}</span>`
+}
+// 招式索引：分类、名称、操作、作用、取舍、关联、依据
+const groups=['横刀','盘龙棍','通用操作','状态与心法','身形招式'];
+const docs=[
+[0,'刀武学技','临流抚刃 · 横刀武学键 · 调息 12 秒','抚刃震气，获得持续 3 秒的「潜鳞」。下一次刀轻蓄或刀重蓄可以直接释放，额外回复 30 点龙威。携带大泽生云时可储存两次。','龙威还差 50 点时，接刀重蓄命中即可补满。敌人贴得太近时可以接刀轻蓄，借后撤拉开距离。','潜鳞 刀重蓄 刀轻蓄 大泽生云 龙游'],
+[0,'刀特殊技','横刀特殊键 · 踢刀攻击','解锁「特殊技强化」天赋后，踢刀命中会给目标施加 30 秒「迷津」，使其受到更多伤害。装配探骊捉影且有可用资源时，命中还会触发追击。','准备连续攻击同一个首领时先踢刀。换目标后看新目标身上有没有迷津。想用卸势缩短收招动作，要等踢刀命中。','迷津 覆泽 探骊捉影 卸势'],
+[0,'刀轻蓄','轻舟渡浦 · 横刀长按轻击','蓄力时快速后撤，出招后可再按轻击接踢刀。潜鳞能免去这次蓄力，上青霄时可直接打出强化招式。','敌人贴身时先用后撤调整距离。若出招后敌人仍在刀的攻击范围内，可接轻派生。敌人已经远离时，可切棍用重蓄追击。','刀轻派生 潜鳞 上青霄 棍重蓄'],
+[0,'刀轻派生','刀轻蓄后再按一次轻击','接在轻蓄后的踢刀追击。在非止戈玩法中，上青霄外也有强韧。装配探骊捉影且有可用资源时，命中可自动追击。','苍龙未旦六重时，在上青霄内用这一脚命中气竭首领，可延长上青霄并刷新强化招式。只打前面的刀轻蓄无法触发。','刀轻蓄 探骊捉影 气竭 强韧'],
+[0,'刀重蓄','横刀长按重击 · 突进斩击','常态命中可回 20 点龙威。消耗潜鳞时免蓄，额外回 30 点，合计 50 点。上青霄中，装配沧溟两生且攒满三颗伏鲸时，可用重击打出重斩。','缺龙威时先用临流抚刃再重蓄。已有两颗伏鲸且龙威已满时，可先用轻蓄进入上青霄，拿到第三颗后等首领站稳再重击。','刀武学技 潜鳞 沧溟两生 覆泽'],
+[1,'棍武学技','兼山定势 · 盘龙棍武学键','挥棍迎击。招架到攻击会触发弹反，接「逐星退月」。未触发弹反时，可再按武学键主动接「乱云渡野」。','首领正要打你，可以等它出手再迎击。首领在打队友，或你需要叠盘龙凛威，就主动接二段。','棍二段 棍弹反 盘龙凛威 龙游'],
+[1,'棍二段','乱云渡野 · 兼山定势未触发弹反时再按武学键','展开链棍旋击，命中首个敌人回 50 点龙威。解锁对应天赋后，命中非玩家目标还能获得一层盘龙凛威。出招时有强韧。','已有一层凛威时，再命中一次就能叠满。等这一轮上青霄结束，才会返还 100 点龙威。别在旋击命中前取消动作。','棍武学技 盘龙凛威 龙威 强韧'],
+[1,'棍弹反','逐星退月 · 兼山定势迎击成功后反击','装备苍龙未旦，弹反成功可回满龙威。随后逐星退月命中，直接进入上青霄。单人玩法还能获得屏息时间。','适合迎接时机明确的攻击。弹反走的是逐星退月这条分支，本次不会打出乱云渡野，也就不会增加盘龙凛威。','棍武学技 棍二段 屏息 苍龙未旦 卸势'],
+[1,'棍特殊技','盘龙棍特殊键 · 范围攻击','展开链棍，扩大打击范围。装配丰颐解锁的赫日行空后，这个按键改为舞棍横扫。','敌人分散在身边时用它覆盖多个目标。想叠盘龙凛威时，要用棍武学技接二段。','赫日行空 棍二段 棍轻蓄'],
+[1,'棍轻蓄','连山出云 · 盘龙棍长按轻击','以链棍扫击较大范围，再按轻击可以接派生。上青霄内若有乘云，这一招和紧随其后的派生都获得伤害加成。','想让整组攻击享受增伤，先棍重，再棍轻，最后接轻派生。只剩很短时间时，先确保能打中眼前的目标。','棍轻派生 棍重蓄 乘云 龙游'],
+[1,'棍轻派生','棍轻蓄后再按一次轻击','接续链棍攻击，继承这一组棍轻蓄的乘云增伤。非止戈玩法中，上青霄外也有强韧。','装配斡旋六合且有资源时，派生后再按轻击可接下击。苍龙未旦六重时，派生命中气竭首领还可延长上青霄。','棍轻蓄 乘云 斡旋六合 气竭 强韧'],
+[1,'棍重蓄','盘龙棍长按重击 · 远距离突进','向目标快速突进。携带苍龙未旦时，在上青霄内释放棍重蓄获得乘云，强化接下来的一次棍轻蓄及其派生。','首领跳远时先用它追上，再接棍轻。若先轻后重，已经打完的那次轻蓄吃不到这次乘云。','乘云 棍轻蓄 斡旋六合 上青霄'],
+[2,'普通轻重击','短按轻击或重击 · 留意当前招式状态','通常短按出普通攻击，长按出蓄力招式。获得免蓄后，可以省去蓄力时间。前一招有后续动作时，再按对应键还能打出派生。普通平 A 暂未确认明确回威依据；免蓄攻击与普通攻击虽然都可能只需点一下，但属于不同招式。','以轻击为例，长按打轻蓄，接着再按一下打轻派生。已有免蓄时，第一下也能直接出蓄力招式。','刀轻蓄 刀轻派生 棍轻蓄 棍轻派生'],
+[2,'易武','易武键 · 在横刀与盘龙棍之间切换','两把武器共用龙威和上青霄的剩余时间。两把武器的轻重强化技分别计次，切换武器不会重置次数。','一把武器的强化招式用完，可以换另一把继续打。想接轻派生时，先打完派生再换武器。','上青霄 龙威 棍重蓄 刀轻派生'],
+[2,'卸势','敌人攻击即将命中时按卸势','非止戈玩法同时装备苍江忽渺和九衢龙见，成功卸势回复 10 点龙威。只用卸势动作缩短收招，没挡到攻击就不会回威。','已有 90 点龙威时，成功卸势一次就能补满。若想直接弹反进入上青霄，则要用棍武学技迎击。','龙威 棍弹反 上青霄'],
+[2,'奇术','独立于武学招式的技能','不同奇术有各自的消耗、调息时间和作用。裂石霄依靠龙威与武学招式进入上青霄，无需先释放奇术。','带了增伤奇术，可以在首领即将停下时提前放，让后面的强化技享受加成。上青霄快结束时，优先打出准备好的重斩。','上青霄 迷津 沧溟两生'],
+[3,'龙威','刀棍共用 · 上限 100 点','攒满龙威可以进入上青霄。常用的两种攒法是棍武学接乱云渡野，或刀武学接重蓄。两种都能在命中时补 50 点。','有 50 点时任选一组。只有 0 点时可以两组都打。满 100 点且携带苍龙未旦时，直接用刀或棍的轻蓄、重蓄进入上青霄。','上青霄 棍二段 刀重蓄 卸势'],
+[3,'上青霄','满龙威后释放蓄力技，或棍弹反后逐星退月命中','这段时间内，刀轻、刀重、棍轻、棍重都能打出免蓄的强化招式。进入时还会获得所装锻体技的相应资源，带大泽生云会再获得一层覆泽。','首领离得远就用棍重追，贴身就用刀轻后撤。想打沧溟两生时，先看伏鲸够不够三颗。结束前看凛威层数，判断下一轮是否需要攒威。','龙威 豆子 覆泽 盘龙凛威 易武'],
+[3,'潜鳞','临流抚刃后生效 · 持续 3 秒','下一次刀轻蓄或刀重蓄免蓄，额外回复 30 点龙威。两招共用这一次机会。','临流抚刃后要及时接招。刀重蓄本身回 20 点，加上潜鳞共 50 点。等潜鳞消失再重蓄，就少了额外的 30 点。','刀武学技 刀轻蓄 刀重蓄 龙威'],
+[3,'迷津','目标身上的易伤状态 · 刀特殊技强化天赋 · 持续 30 秒','踢刀命中后，目标受到的气血伤害提高 3%。若目标没有八方风雷枪的易伤，受到的气血和真气伤害再提高 3%。攻击者使用九衢龙见或苍江忽渺时，目标受到的气血伤害还会额外提高 6%。','先给要集火的目标挂迷津。开启大泽生云对应效果后，自身有覆泽时，蓄力技命中带迷津的目标可延长 10 秒，每 5 秒最多触发一次，剩余时间最多 30 秒。','刀特殊技 覆泽 大泽生云 会意转会心'],
+[3,'盘龙凛威','盘龙棍天赋 · 最多两层','乱云渡野命中非玩家目标获得一层。叠到两层后，在上青霄结束时消耗两层并返还 100 点龙威。','一层时，下一轮仍要准备攒威招式。两层时，等上青霄结束就能直接再用免蓄招式。棍弹反和通用卸势都不会叠这一层。','棍二段 棍弹反 上青霄 龙威'],
+[3,'豆子','锻体技资源的俗称 · 取决于装配的招式','每次进入上青霄，健壮获得伏鲸，精干获得斡维，灵动获得获珠。伏鲸最多三颗，后两种最多两格。丰颐使用赫日行空，无需攒豆。','看自己装的招式。沧溟两生要三颗伏鲸，探骊捉影和斡旋六合有各自的追击条件。退出上青霄后保留未用的资源。','沧溟两生 探骊捉影 斡旋六合 赫日行空'],
+[3,'苍龙未旦','盘龙棍心法 · 免蓄入场、弹反与乘云','零重即可在满威后免蓄进入上青霄。弹反成功可回满龙威，逐星退月命中直接进入上青霄。青霄内用棍重蓄获得乘云。','进阶后，龙游可强化乘云。逐星退月使龙威超过 100 点时，溢出部分可在退场后返还，最多 50 点。六重还能用轻蓄派生命中气竭首领刷新招式。','棍弹反 乘云 龙游 气竭'],
+[3,'大泽生云','横刀心法 · 两次充能、覆泽与迷津','临流抚刃可储存两次。每次进入上青霄获得一层覆泽，最多四层，每层提高 5% 横刀青霄强化技伤害。','进阶后，覆泽能帮助延长迷津，并让每层覆泽为沧溟两生增加 40% 基础伤害。六重时，零层使用临流抚刃可得一层。沧溟两生消耗满四层后能保留一层。','刀武学技 迷津 覆泽 沧溟两生'],
+[3,'乘云','苍龙未旦 · 上青霄内释放棍重蓄','下一次棍轻蓄「连山出云」及其派生伤害提高 15%。龙游会把乘云强化为「乘云·行雨」，使加成提高到 30%。','棍重蓄后接棍轻蓄，再按轻击接派生，这两段都能享受加成。切回横刀出招时，刀招不会获得这份增伤。','棍重蓄 棍轻蓄 棍轻派生 龙游'],
+[3,'龙游','苍龙未旦进阶效果 · 释放任一裂石霄武学技','获得龙游后，这一轮上青霄内获得的乘云会强化为乘云·行雨。下一次连山出云及其派生的增伤提升至 30%。','可以先用棍武学接二段补满龙威，再用棍重进入上青霄，最后接棍轻和轻派生。只有龙游时，还要用棍重触发乘云。','苍龙未旦 乘云 棍武学技 刀武学技'],
+[3,'覆泽','大泽生云 · 自身增益 · 最多四层','每进一次上青霄加一层。每层提高 5% 横刀青霄强化技伤害。解锁重斩增伤后，每层还会提高沧溟两生 40% 基础伤害，重斩命中会消耗覆泽。','三颗伏鲸决定能否出重斩，覆泽决定这刀能得到多少加成。大泽生云六重时，零层先用临流抚刃补一层，再进三次青霄，就能攒满四层。','大泽生云 迷津 豆子 沧溟两生'],
+[3,'屏息','单人玩法 · 棍弹反后逐星退月命中','逐星退月命中后获得短暂的屏息时间，给你留出观察敌人和衔接招式的机会。','反击命中后看敌人的位置。距离拉开就用棍重追击，仍在近处可以直接接强化招式。多人副本按正常节奏衔接。','棍弹反 苍龙未旦 上青霄'],
+[3,'气竭','首领真气耗尽 · 苍龙未旦六重可触发刷新','上青霄期间，刀或棍的轻蓄派生命中气竭首领，可延长上青霄 4 秒，刷新强化招式次数，并再次获得入场时对应的锻体资源和覆泽。每 30 秒最多触发一次。','首领即将气竭时，留一组轻蓄和派生。看到首领气竭后让派生打中，再接刷新出来的强化技。','苍龙未旦 刀轻派生 棍轻派生 覆泽'],
+[3,'强韧','出招时抵抗受击打断','强韧能防止一般攻击打断动作，仍会受到伤害，也可能被强控打断。乱云渡野有强韧。非止戈玩法中，青霄外的刀棍重蓄和轻派生也有强韧。','遇到普通攻击时，可以判断能否继续打完这一招。面对强控或高伤害招式，优先闪避或卸势。','棍二段 刀重蓄 棍重蓄 卸势'],
+[3,'会意转会心','横刀特殊技强化天赋 · 自身攻击带迷津的目标','对带迷津的目标造成伤害时，自身正常生效的会意率会转化为直接会心率，最多转化 12%。','目标换了，先看新目标有没有迷津。这个效果取决于你正在攻击的目标，不能直接当作常驻的 12% 会心率。','刀特殊技 迷津'],
+[4,'沧溟两生','健壮解锁 · 横刀 · 上青霄内消耗三颗伏鲸','装配后，每进入一次上青霄获得一颗伏鲸。攒满三颗时用横刀重击蓄力，打出集中在一刀的重斩。','首领停下再出刀。先看目标身上的迷津和自己身上的覆泽，前者增加目标受到的伤害，后者可提高重斩的基础伤害。','豆子 覆泽 迷津 刀重蓄 上青霄'],
+[4,'探骊捉影','灵动解锁 · 横刀 · 由踢刀触发','有可用锻体资源时，刀特殊技或刀轻派生命中会消耗一格，自动穿行追击，连续斩击敌人。','想主动打出追击，可用刀轻蓄接轻派生。想把追击留给下一名敌人，要注意用刀特殊技补迷津也会触发它。','刀特殊技 刀轻派生 迷津 豆子'],
+[4,'斡旋六合','精干解锁 · 盘龙棍 · 轻派生后继续轻击','上青霄期间，棍轻蓄接轻派生后，再按轻击消耗一格锻体资源，翻身从上向下打击。棍重、棍轻强化技交替使用时，可再次使用前一招。','先用棍重接近并拿到乘云，再用棍轻和派生获得增伤，最后接下击。目标快要离开攻击范围时，先判断下击能否落在目标身上。','棍重蓄 棍轻蓄 棍轻派生 乘云 豆子'],
+[4,'赫日行空','丰颐解锁 · 替换盘龙棍特殊技','挥棍横扫周围敌人。单人玩法中，舞棍时可以格挡来招并回复龙威。收招时龙威已满，可直接进入上青霄。','敌人围上来时，迎着攻击开舞棍，留意耐力和龙威。想用逐星退月反击时，改用棍武学技迎击。','棍特殊技 棍弹反 龙威 上青霄']
+];
+const keys={q:['KeyQ','Q','武学技'],special:['Backquote','~','特殊技'],light:['Mouse0','左键','轻击'],heavy:['KeyR','R','重击'],swap:['Tab','Tab','易武'],cancel:['KeyE','E','卸势'],mystic:['KeyF','F','奇术']};
+const names={q:'武学技',special:'特殊技',light:'轻蓄',heavy:'重蓄',swap:'易武',cancel:'卸势收招',mystic:'奇术',end:'等到退场',parry:'弹反命中',block:'卸势成功',guard:'挡到强招',soft:'挡到普通招',miss:'横扫未挡到',ex:'敌人气竭',delay:'经过 1 秒',break:'被迫停手'};
+const get=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}};
+function save(k,v){try{localStorage.setItem(k,JSON.stringify(v));return true}catch{return false}}
+const defaults=()=>Object.fromEntries(Object.entries(keys).map(([k,[code,label]])=>[k,{code,label}]));
+let binds=defaults(),stored=get('lieshixiao_keybinds_v2',{});
+for(let k in binds)if(typeof stored[k]?.code==='string'&&typeof stored[k]?.label==='string')binds[k]=stored[k];
+const escapeText=t=>String(t).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const key=k=>binds[k]?`<kbd>${escapeText(binds[k].label)}</kbd>`:'';
+const slotNames=['刀轻','刀重','棍轻','棍重'];
+const cap=s=>[3,2,2,0][s.form];
+const seconds=s=>s.form===2?9.5:7.5;
+const init=(opts={})=>{
+ const st={staff:false,form:0,wei:50,sky:0,beans:0,stacks:0,hidden:0,ready:false,follow:false,slots:[],mist:0,cd:0,charges:2,regen:0,daze:0,tier:0,ex:false,excd:0,hits:0,round:0,talent:true,wind:0,dragon:false,spin:false,air:false,reserve:0,...opts};
+ st.beans=Math.min(cap(st),st.beans);return st
+};
+function enterSky(s){
+ s.wei=0;s.sky=seconds(s);s.hidden=0;s.round++;s.beans=Math.min(cap(s),s.beans+1);
+ s.daze=Math.min(4,s.daze+1);
+ s.slots=[1,1,1,1];s.ready=s.follow=s.spin=s.air=false;s.wind=0
+}
+const weapon=s=>s.staff?'盘龙棍':'横刀';
+const slot=(s,k)=>(s.staff?2:0)+(k==='heavy'?1:0);
+const big=(s,k)=>s.form===0&&k==='heavy'&&!s.staff&&((s.sky&&s.beans===3&&s.slots[1])||(!s.sky&&s.wei===100&&s.beans>=2));
+function label(s,k){
+ const w=s.staff?'棍':'刀';
+ if(k==='swap')return s.staff?'切横刀':'切盘龙棍';
+ if(k==='q')return s.staff?(s.ready?'棍二段 · 乱云渡野':'棍武学起手'):'刀武学技';
+ if(k==='special'&&s.staff&&s.form===3)return '赫日行空';
+ if(k==='light'&&s.air)return '斡旋六合';
+ if(k==='special')return w+'特殊技';
+ if(k==='light'&&s.follow)return w+'轻派生';
+ if(big(s,k))return '沧溟两生';
+ if(['light','heavy'].includes(k))return w+' · '+((s.sky?s.slots[slot(s,k)]:s.wei===100||(!s.staff&&s.hidden))?'免':'')+names[k];
+ return names[k]
+}
+function tick(s,t){
+ const dec=n=>Math.max(0,Math.round((n-t)*100)/100);
+ s.hidden=dec(s.hidden);s.mist=dec(s.mist);s.cd=dec(s.cd);s.excd=dec(s.excd);
+ if(s.charges<2){s.regen+=t;while(s.charges<2&&s.regen>=11.999){s.regen-=12;s.charges++}if(s.charges===2)s.regen=0}
+ if(!s.sky)return '';
+ s.sky=dec(s.sky);
+ if(s.sky)return '';
+ s.follow=s.ready=s.ex=s.air=s.dragon=false;s.wind=0;s.slots=[];
+ const saved=s.reserve;s.reserve=0;
+ if(s.talent&&s.stacks===2){s.stacks=0;s.wei=100;return '两层凛威结算，返还 100 龙威，可直接再进。'}
+ s.wei=saved;if(saved)return '弹反溢出返还 '+saved+' 龙威。';return '上青霄结束，未触发返还。保留豆子和已有凛威。'
+}
+// 课程、跟练和自由练习共用结算，不按轮次改写数值。
+function act(s,k){
+ let msg=[],prev=s.wei;
+ const gain=n=>{if(!s.sky){s.wei=Math.min(100,s.wei+n);if(s.wei===100)s.hidden=false;msg.push(`龙威 ${prev} → ${s.wei}${s.wei===100?'，可直接免蓄。':'。'}`)}};
+ if(k==='end'||k==='delay'||k==='break'){
+ if(k==='end'&&!s.sky)return {error:'当前没有进入上青霄。'};
+ if(k==='break')s.ready=s.follow=false;
+ return {msg:tick(s,k==='end'?s.sky:k==='delay'?1:3)||(k==='break'?'停手 3 秒，中断待接招式。':'时间推进 1 秒。')}
+ }
+ if(k==='ex'){
+ if(!s.sky||s.tier!==6||s.excd||s.ex)return {error:'需要六重示例、上青霄中且刷新可用。'};
+ s.ex=true;return {msg:'已标记气竭。用轻蓄后的派生命中。'}
+ }
+ if(k==='q'&&!s.staff&&!s.charges)return {error:'刀武学技还在调息。切棍攒威，或推进时间。'};
+ if(k==='parry'&&(!s.staff||!s.ready))return {error:'先用盘龙棍武学技起手，再模拟迎击。'};
+ if(k==='block'&&(s.sky||s.wei===100))return {error:'仅模拟常态未满威时成功卸势。'};
+ if(k==='q'&&s.staff&&s.sky)return {error:'练习器只模拟常态棍武学技。等到退场再用，就能为下一轮攒威。'};
+ if(s.spin&&['guard','soft','miss'].includes(k)){
+ s.spin=false;gain(k==='guard'?50:k==='soft'?20:0);
+ if(s.wei===100){enterSky(s);msg.push('赫日行空收招时满威，直接入场。')}
+ return {msg:msg.join('')}
+ }
+ if(['guard','soft','miss'].includes(k))return {error:'先开赫日行空。'};
+ if(s.air&&k==='light'){s.beans--;s.hits++;s.air=false;return {msg:'斡旋六合下击，消耗一格。'}}
+ const combo=k==='light'&&s.follow,second=s.ready&&s.staff,idx=slot(s,k);
+ if(!combo&&(k==='light'||k==='heavy')&&s.sky&&!s.slots[idx])return {error:slotNames[idx]+'免蓄已用。可换一招、易武，或等到退场。'};
+ s.ready=s.follow=s.air=s.spin=false;
+ if(k==='swap'){s.staff=!s.staff;msg.push('换成'+weapon(s)+'，两把武器共享龙威。')}
+ if(k==='mystic')msg.push('穿插奇术，不改动龙威。');
+ if(k==='cancel')msg.push('仅做卸势动作，未模拟挡到攻击，不回威。');
+ if(k==='block'){msg.push('成功卸势 +10。');gain(10)}
+ if(k==='parry'){if(s.tier===6)s.reserve=Math.min(50,s.wei);enterSky(s);msg.push('逐星退月命中，直接入场。没有叠凛威。单人可获屏息。')}
+ if(k==='special'){
+ if(s.staff&&s.form===3){s.spin=true;s.hits++;msg.push('赫日行空替换棍特殊技。选择本次格挡结果。')}else if(s.staff){msg.push('棍特殊技两段命中。');gain(20)}
+ else{s.mist=30;s.cd=0;msg.push('命中目标，挂上 30 秒迷津。')}
+ }
+ if(k==='q'){
+ if(s.tier===6)s.dragon=true;
+ if(!s.staff){s.charges--;s.hidden=!s.sky&&s.wei<100?3:0;if(s.tier===6&&!s.daze)s.daze=1;msg.push(s.hidden?'获得潜鳞，可免蓄一次。龙威暂时不变。':'已有青霄免蓄条件，练习中不会额外储存潜鳞。')}
+ else if(!second){s.ready=true;msg.push('等来招弹反，或再按一次主动旋击。')}
+ else{gain(50);if(s.talent){s.stacks=Math.min(2,s.stacks+1);msg.push('盘龙凛威 '+s.stacks+'/2。')}else msg.push('未启用返还天赋。')}
+ }
+ if(combo){
+ if(s.form===2&&s.staff&&s.sky&&s.beans)s.air=true;
+ if(s.sky&&s.ex&&!s.excd&&s.tier===6){
+ s.ex=false;s.excd=30;s.sky=Math.min(seconds(s)+4,s.sky+4);s.beans=Math.min(cap(s),s.beans+1);s.daze=Math.min(4,s.daze+1);s.slots=[1,1,1,1];
+ msg.push('命中气竭，延长 4 秒，加一豆、一层大泽，刷新免蓄。')
+ }else{msg.push('派生命中，接完这组轻击。');gain(s.staff?10:20)}
+ }else if(k==='heavy'||k==='light'){
+ if(!s.sky&&s.wei===100){
+ enterSky(s);msg.push('免蓄进入上青霄。')
+ }
+ if(s.sky){
+ if(big(s,k)){
+ const layers=s.daze;s.beans=0;s.daze=s.tier===6&&layers===4?1:0;s.hits++;
+ msg.push('沧溟两生消耗三豆。覆泽 '+layers+' → '+s.daze+'。按长循环示例，仍可接普通刀重免蓄。')
+ }else{
+ s.slots[idx]=0;msg.push('已用'+slotNames[idx]+'免蓄。');
+ if(s.staff&&k==='heavy'){s.wind=s.dragon?30:15;msg.push('获得乘云，下一次棍轻蓄及派生增伤 '+s.wind+'%。')}
+ if(s.staff&&k==='light'&&s.wind){msg.push('本次棍轻蓄及派生享受乘云 +'+s.wind+'%。');s.wind=0}
+ if(s.form===2){s.slots[2]=Number(idx!==2);s.slots[3]=Number(idx!==3)}
+ }
+ }else{
+ let free=!s.staff&&s.hidden;if(free){s.hidden=false;msg.push('消耗潜鳞。')}
+ gain(s.staff?(k==='heavy'?10:5):(k==='heavy'?20:10)+(free?30:0))
+ }
+ if(k==='light'){s.follow=true;msg.push('可接轻击派生。')}
+ if(s.tier>=3&&s.daze&&s.mist&&!s.cd){let inc=Math.min(10,30-s.mist);if(inc>0){s.mist+=inc;s.cd=5;msg.push('续迷津至 '+Math.ceil(s.mist)+' 秒。')}}
+ }
+ if(s.form===1&&!s.staff&&s.beans&&(k==='special'||combo)){s.beans--;s.hits++;msg.push('命中后自动触发探骊捉影，消耗一格。')}
+ return {msg:msg.join('')}
+}
+function advice(s){
+ if(s.spin)return '按来招选格挡结果。收招时龙威满了就进场。';
+ if(s.air)return '继续轻击，用一格锻体资源打出斡旋六合。';
+ if(s.form===2&&s.sky&&s.staff&&s.beans)return s.follow?'再按轻击出派生，然后接斡旋六合。':s.slots[3]?'先棍重取得乘云，接棍轻享受增伤。':'用棍轻接派生，或重复重轻交替。';
+ if(!s.ready&&s.form===3&&s.staff&&!s.sky&&s.wei<100)return '用棍特殊技舞棍，再选择这次有没有挡到攻击。';
+ if(s.form===1&&s.beans&&!s.staff)return '刀轻派生或刀特殊技命中，可自动消耗一格追击。';
+ if(s.ready)return '对方出招就试弹反，没有来招就再用武学技打出棍二段。';
+ if(s.sky&&s.beans===3&&s.slots[1]&&!s.staff)return '三豆已齐，想打沧溟两生就直接用横刀重击。';
+ if(s.follow)return '还在攻击范围内就接轻击派生。想追击远处目标可以改用棍重蓄。';
+ if(s.sky){
+ if(s.beans===3&&s.slots[1])return (s.staff?'切回横刀，':'')+'用刀重打出沧溟两生，别让目标跑出范围。';
+ let left=slotNames.filter((n,i)=>s.slots[i]);
+ return left.length?'剩余免蓄有'+left.join('、')+'。按距离选招，够不到就换武器。':'免蓄已经用完，可等到退场看返还。'
+ }
+ if(s.wei===100&&s.staff)return '可用棍重进场拿乘云，再接棍轻。';
+ if(s.wei===100)return '满威了！可直接用轻蓄或重蓄进场。'+(s.form===0&&s.beans>=2?'先用轻蓄进场，再用横刀重击演示三豆爆发。':'不用先补武学技。');
+ if(!s.staff&&s.hidden)return '已有潜鳞，接刀重蓄可快速补龙威。';
+ if(s.wei===50&&s.staff&&s.tier===6)return '用棍武学两段攒满威并获得龙游，再用棍重拿乘云。';
+ if(s.wei===90)return '还差 10 点。有来招可试「卸势成功」，没有来招可继续用蓄力技攒威。';
+ if(s.wei>=50&&s.charges)return (s.staff?'先切横刀。':'')+'刀武学技接重蓄能补满。'+(!s.mist?'想让爆发吃到增伤，也可先挂迷津。':'');
+ return (s.staff?'':'切到盘龙棍，')+'武学技接二段攒威。若敌人出招，也可尝试弹反或卸势。'
+}
+function hud(s,full=false){
+ let pct=s.sky?Math.min(100,s.sky/seconds(s)*100):s.wei;
+ const pips=(name,n,max,square)=>`<div class="stat"><div class="spread"><b>${name}</b><span><span class="num">${n}</span> / ${max}</span></div><div class="pips">${Array.from({length:max},(_,i)=>`<i class="pip ${square?'square':''} ${i<n?'lit':''}"></i>`).join('')}</div></div>`;
+ const chips=[s.sky?'上青霄中':s.wei===100?'满威 · 可免蓄':'常态',s.hidden&&'潜鳞 '+Math.ceil(s.hidden)+' 秒',s.wind&&'乘云 +'+s.wind+'%',s.dragon&&'龙游',s.air&&'可接斡旋六合',s.spin&&'舞棍中',s.ready&&'可接棍二段',s.follow&&'可接轻派生',s.mist>0&&'迷津 '+Math.ceil(s.mist)+' 秒',s.ex&&'目标气竭','覆泽 '+s.daze+'/4',s.excd>0&&'刷新还需 '+Math.ceil(s.excd)+' 秒',full&&'刀武学 '+s.charges+'/2'+(s.charges<2?'（'+Math.ceil(12-s.regen)+' 秒回一层）':''),!s.talent&&'未开返还天赋'].filter(Boolean);
+ return `<div class="hud ${s.sky?'sky':s.wei===100?'full':''}"><div class="hudtop"><div class="stat"><div class="spread"><b>${s.sky?'上青霄':'龙威'}</b><span><span class="num">${s.sky?s.sky.toFixed(1):s.wei}</span> ${s.sky?'秒':'/ 100'}</span></div><div class="bar"><div class="fill" style="width:${pct}%"></div></div></div>${cap(s)?pips(['伏鲸','获珠','斡维'][s.form]+'（豆）',s.beans,cap(s),false):'<div class="stat"><b>赫日行空</b><div class="muted" style="margin-top:4px">无需攒豆</div></div>'}${pips('盘龙凛威',s.stacks,2,true)}</div><div class="row"><b class="wpn ${s.staff?'staff':''}">WPN: ${weapon(s)}</b>${chips.map(x=>`<span class="pill">${x}</span>`).join('')}</div>${s.sky?`<div class="row muted">slots: ${slotNames.map((n,i)=>`<span class="pill ${s.slots[i]?'':'used'}">${n}</span>`).join('')}</div>`:''}</div>`
+}
+const lessons=[
+ ['刀','认识横刀','先拿免蓄，再攒龙威','为什么先用横刀武学技？','龙威是两把武器共用的能量。先从半条开始试。通常要按住重击等待蓄力，用过横刀武学技，就能省去这段等待，这就叫「免蓄」。',{},[
+ ['q','先用武学技，看看龙威变不变。'],
+ ['heavy','有了「潜鳞」，下一次重蓄可以直接打出来。试着用它补满龙威。']
+ ],'武学技给机会，接下来的重蓄才回威。实战先看资源条，已经满了就留着武学技。','潜鳞 刀重蓄 刀特殊技'],
+ ['棍','学用棍法','主动进攻或迎击','敌人不打我，棍子还能攒威吗？','能。这里从零龙威开始，手上是盘龙棍。第一段武学技挥棍迎击，接下来要观察敌人有没有出招。',{staff:true,wei:0},[
+ ['q','先用盘龙棍武学技起手。'],
+ ['q parry','没人打你就再按武学键旋击。有来招则可以弹反，试选一种结果。']
+ ],'主动二段可以攒威、叠凛威；迎击成功则有反击机会。弹反命中后会直接进青霄，不叠主动二段的凛威。可重试另一条。','棍二段 棍弹反 卸势'],
+ ['云','进入青霄','按距离选择免蓄','龙威满了，哪一招先打？','上青霄是一段可以快速打出蓄力招式的时间。装备「苍龙未旦」后，满威就可直接免蓄。先在横刀上试轻、重两种起手。',{wei:100},[
+ ['light heavy','想后撤选轻蓄，想往前突袭选重蓄。两者都会进入上青霄。'],
+ ['swap','看下方划掉的招式。切到盘龙棍，看看还有哪些能用。'],
+ ['heavy light','目标跑远可用棍重追，目标聚在一起可选棍轻。']
+ ],'第一招已经算进本轮。切换武器可以用另一把的次数，青霄时间仍是同一段。','上青霄 易武 刀轻派生'],
+ ['换','看懂返还','两层凛威的作用','退场后还要重新攒吗？','看盘龙凛威。它是武学天赋的层数，在这里用棍二段来叠。本课从已有一层、半条龙威开始，观察第二层什么时候生效。',{wei:50,staff:true,stacks:1},[
+ ['q','先挥棍，准备接第二段。'],['q','打出第二段，把凛威叠到两层。'],['heavy','棍重直接进青霄。这时候还没有返还。'],['end','假设这一轮时间到了，看看龙威。'],['light heavy','返还后已经满威，跳过攒威招式，直接再进。']
+ ],'装了相关天赋，叠满两层，退场才返 100。没有这两层，就看实际龙威补缺口。','盘龙凛威 棍二段 龙威'],
+ ['星','三豆爆发','打出沧溟两生','第三颗豆子，怎么换成重斩？','每次进青霄得一颗豆子。假设你已用健壮身形解锁、装好横刀招式「沧溟两生」，并在前两轮攒了两豆。',{wei:100,beans:2},[
+ ['special','先用刀特殊技给目标挂迷津，让接下来的攻击吃到增伤。'],['light','刀轻免蓄进场，拿第三豆，把刀重留给爆发。'],['heavy','现在有三豆，目标身上有迷津。用横刀重击打出沧溟两生。']
+ ],'本课选的是沧溟两生。豆子决定能不能出这刀，迷津负责增伤。换装其他身形招式后，收尾也要跟着换。','沧溟两生 豆子 迷津']
+];
+let page=0,lesson=0,ls=init(),li=0,feedback='',done=get('lsx_course3',{}),doc=docs[0],filter=0,query='';
+function refs(str){return str.split(' ').map(x=>`<button data-doc="${x}" class="choice">${x} ↗</button>`).join(' ')}
+function startLesson(i){lesson=i;li=0;ls=init(lessons[i][5]);feedback='';course()}
+function learn(k){
+ const steps=lessons[lesson][6];if(li>=steps.length)return;
+ if(!steps[li][0].split(' ').includes(k)){feedback='这一步先试下方高亮的招式。想任意出招，可去「连招练习」选自由模式。';course();return}
+ feedback=act(ls,k).msg;li++;
+ if(li===steps.length){done[lesson]=true;save('lsx_course3',done)}
+ course()
+}
+function course(){
+ const [icon,title,sub,h,intro,o,steps,summary,related]=lessons[lesson],fin=li===steps.length;
+ $('main').innerHTML=`<div class="grid"><aside><div class="sidehead spread"><h3>入门五课</h3><small>已学 ${lessons.filter((_,i)=>done[i]).length} / 5</small></div><div class="lessonlist">${lessons.map(([ic,t,desc],i)=>`<button class="lesson ${lesson===i?'on':''}" data-lesson="${i}">${ico(ic)}<span><b>${t}</b><small>${desc}</small></span><span class="tick">${done[i]?'✓':lesson===i?'›':''}</span></button>`).join('')}</div><div class="desk"><div class="rule"></div><button class="link" data-page="3">${ico('书',17)} 这次技能改了什么？</button></div></aside>
+ <article class="panel"><div class="spread"><b class="cap">第${'一二三四五'[lesson]}课　/　${title}</b><button class="link" data-lesson="${lesson}">${ico('转',16)} 重试</button></div><h2 class="heading">${h}</h2><p class="intro">${intro}</p>
+ ${hud(ls)}
+ <div class="step"><div class="spread"><strong>${fin?'本课完成':`动手试试　${li+1} / ${steps.length}`}</strong><span class="progress">${steps.map((_,i)=>`<i class="${i<=li?'on':''}"></i>`).join('')}</span></div>
+ <div aria-live="polite">${feedback?`<div class="tip">${feedback}</div>`:''}</div>
+ ${fin?`<p>${summary}</p><button class="primary mainbtn" ${lesson===4?'data-drill="0"':`data-lesson="${lesson+1}"`}>${lesson===4?'去练一套连招':'下一课 · '+lessons[lesson+1][1]}　→</button>`:`<p>${steps[li][1]}</p><div class="row">${steps[li][0].split(' ').map(k=>`<button class="primary mainbtn" data-act="${k}">${key(k)} ${label(ls,k)}　→</button>`).join('')}<small>点按钮或按对应键</small></div>`}</div>
+ <div class="rule"></div><div class="row"><small>关联招式与效果</small>${refs(related)}${lesson===4?'<button class="link" data-page="4">比较四种身形 →</button>':''}</div></article></div>
+ <p class="muted">课程为分步演示，默认命中。默认带苍龙未旦和大泽生云。切到「连招练习」可练 12 月 30 日更新后的路线。</p>`;
+}
+function openDoc(name){doc=docs.find(x=>x[1]===name)||docs[0];filter=doc[0];query='';go(1)}
+function catalog(){
+ $('main').innerHTML=`<div class="title spread"><h2>招式与增益图鉴</h2><input id="search" type="search" placeholder="搜索招式、效果或操作" aria-label="搜索图鉴" value="${escapeText(query)}"></div>
+ <div class="tabs">${[...groups,'全部'].map((g,i)=>`<button data-filter="${i}" class="${i===filter&&!query?'on':''}">${g}</button>`).join('')}</div>
+ <div class="catalog"><div class="list" id="list"></div><article id="detail" class="panel detail"></article></div>`;
+ $('search').oninput=e=>{query=e.target.value.trim();$('main').querySelectorAll('.tabs button').forEach((b,i)=>b.classList.toggle('on',!query&&i===filter));showDoc()};showDoc()
+}
+const weiRows=Object.freeze([
+ ['普通轻击、普通重击','暂未确认','muted'],
+ ['横刀轻蓄，上挑命中','+10','gain'],
+ ['横刀轻蓄后的派生','+20','gain'],
+ ['横刀重蓄，两段全部命中','+20','gain'],
+ ['横刀武学技接重蓄','+50','high'],
+ ['盘龙棍轻蓄','+5','gain'],
+ ['盘龙棍轻蓄后的派生','+10','gain'],
+ ['盘龙棍重蓄','+10','gain'],
+ ['盘龙棍特殊技二段','+20','gain'],
+ ['盘龙棍武学技二段','+50','high'],
+ ['成功卸势','+10','gain'],
+ ['空按卸势取消后摇','0','zero'],
+ ['棍武学技弹反成功（携带苍龙未旦）','直接回满','high']
+].map(Object.freeze));
+const bladeLightRows=Object.freeze([
+ ['武学技（Q），获得潜鳞','0','0'],
+ ['轻蓄（左键），上挑命中','10 + 30（潜鳞）','40'],
+ ['轻派生（再按左键）','20','60']
+].map(Object.freeze));
+function bladeLightSection(){
+ return `<p>横刀武学技接轻蓄，命中后可回复 40 点龙威，接完轻派生则共回复 60 点。</p>
+ <table class="tui-table">
+ <thead><tr><th scope="col">操作</th><th scope="col" class="num-col">回复龙威</th><th scope="col" class="num-col">累计</th></tr></thead>
+ <tbody>${bladeLightRows.map(([action,gain,total])=>`<tr><td>${action}</td><td class="num-col val-${gain==='0'?'zero':'gain'}">${gain}</td><td class="num-col val-${total==='0'?'zero':total==='60'?'high':'gain'}">${total}</td></tr>`).join('')}</tbody>
+ </table>
+ <p>所以横刀有两种常用的攒威方式：</p>
+ <ul class="tui-list">
+ <li>Q → 重蓄：回复 50 点，动作步骤少。</li>
+ <li>Q → 轻蓄 → 轻派生：回复 60 点，还能利用轻蓄后撤调整身位。</li>
+ </ul>
+ <div class="tip"><b>60 龙威速满示例</b><br>举个例子，假如你当前有 60 点龙威，那么直接 Q 接轻蓄就能满威，不需要再接派生来攒威。</div>
+ <p>以上按常态、招式命中计算，数值依据 <a target="_blank" rel="noopener" href="https://www.xiaohongshu.com/explore/6b2e7240000000001100f794">技能面板 ↗</a> 和 <a target="_blank" rel="noopener" href="https://www.xiaohongshu.com/explore/6b2fac520000000004027c57">玩家技能整理 ↗</a>。</p>`
+}
+function weiGainSection(showTryBtn = true){
+ return `<p>按 12 月 30 日更新后的非止戈玩法：成功卸势会增加 10 点龙威，普通平 A 暂时没有查到明确的回威依据。常态下的龙威获取方式整理如下：</p>
+ <table class="tui-table">
+ <thead><tr><th scope="col">操作</th><th scope="col">回复龙威</th></tr></thead>
+ <tbody>${weiRows.map(([action,value,type])=>`<tr><td>${action}</td><td class="val-${type}">${value}</td></tr>`).join('')}</tbody>
+ </table>
+ <p>卸势数值来自 <a target="_blank" rel="noopener" href="https://www.xiaohongshu.com/explore/6b350569000000000901b622">12 月 30 日游戏更新邮件 ↗</a>，其他招式数值参考 <a target="_blank" rel="noopener" href="https://www.xiaohongshu.com/explore/6b2fac520000000004027c57">玩家技能整理 ↗</a>，尚未全部经过实机验证。</p>
+ <div class="tip"><b>重要区别</b><br>免蓄攻击和普通攻击虽然都可能只需要点一下，但属于不同的招式。</div>
+ <p>例如你现在有 90 点龙威，可以选择：</p>
+ <ul class="tui-list">
+ <li>成功卸势一次，回到 100。</li>
+ <li>横刀轻蓄命中，回到 100。</li>
+ <li>盘龙棍重蓄命中，回到 100。</li>
+ </ul>
+ <p>这也是为什么理解回威机制之后，连招就可以根据战斗情况灵活变化。</p>
+ ${showTryBtn?'<div class="row"><button data-drill="6">试练 90 龙威补满 →</button></div>':''}
+ <h4>横刀武学技接轻蓄：40 / 60 龙威拆分</h4>${bladeLightSection()}`
+}
+function showDoc(){
+ const result=docs.filter(d=>query?(d.slice(1,6).join('')+['横刀苍江忽渺','盘龙棍九衢龙见','通用操作','状态增益心法','形态技能身形招式锻体技'][d[0]]).includes(query):filter===5||filter===d[0]);
+ if(!result.includes(doc))doc=result[0];
+ $('list').innerHTML=result.map(d=>`<button class="entry ${d===doc?'on':''}" data-entry="${docs.indexOf(d)}">${d[1]}<small>${groups[d[0]]}　›</small></button>`).join('')||'没有匹配的词条。';
+ if(!doc){$('detail').innerHTML='试试搜「龙威」「棍」或「迷津」。';return}
+ const [g,n,op,what,how,rel]=doc;
+ $('detail').innerHTML=`<div class="spread"><span class="cap">${groups[g]}${g<2?' · '+['苍江忽渺','九衢龙见'][g]:''}</span><small>国服 · 非止戈</small></div><h2 class="heading">${n}</h2><div class="tip">${op}</div><h3>触发与效果</h3><p>${what}</p><h3>实战怎么接？</h3><p>${how}</p>${n === '龙威'?`<h3>常态龙威获取方式</h3>${weiGainSection(false)}`:''}${n === '刀武学技'?`<h3>横刀两种常用攒威方式</h3>${bladeLightSection()}`:''}<h3>关联招式与增益</h3>
+ <div class="row">${refs(rel)}</div><div class="rule"></div><div class="spread"><button class="link" data-page="0">← 返回入门课</button>${['会意转会心','强韧','普通轻重击'].includes(n)?'':`<button class="primary" data-try="${docs.indexOf(doc)}">${g===4?'查看身形详解':'去自由练习'} →</button>`}</div>`;
+}
+// 每一项用相同的按键序列演示，不对动作直接赋予预设结果。
+// 据 12.30 玩家文字版拆成可操作步骤。end 表示等本轮倒计时自然结束。
+const peanutStart='special cancel swap q q light heavy swap light heavy end';
+const peanutMid='swap q q swap q heavy light heavy swap light heavy end';
+const peanutBurst='light heavy swap heavy end';
+const peanutLoop='swap q q swap q heavy light heavy swap light heavy end q q swap q heavy light heavy swap light heavy end '+peanutBurst;
+const potatoNormal='light light heavy swap heavy light light end q q swap q heavy';
+const potatoBurst='light light heavy heavy end';
+const potatoSet=potatoNormal+' '+potatoNormal+' '+potatoBurst;
+const routes=[
+ ['12.30 · 十人本无格反 · 三轮入门',{tier:6},[peanutStart,peanutMid,peanutBurst].join(' '),'Peanut 的棍起手。刀特命中后卸势收招，先取第一层凛威。第二轮退场返满，第三轮用棍轻、棍重接横刀沧溟。','6b3522d4000000000202e6d2'],
+ ['12.30 · 十人本 · 接第二轮爆发',{tier:6},[peanutStart,peanutMid,peanutBurst,peanutLoop].join(' '),'前三轮同入门路线。第一刀后从零龙威续打，棍二段和刀武接重各补半条。后半按作者的续循环原则展开。','6b3522d4000000000202e6d2'],
+ ['12.30 · 刀起手 · 双派生三刀',{tier:6},['special q heavy',potatoSet,potatoSet,potatoNormal,potatoNormal,'light light heavy special heavy end'].join(' '),'土豆的两分钟木桩思路。每组三轮，前两轮打两把武器的轻派生，第三轮沧溟后补刀重。返满后省略补威动作，第三刀后穿插刀特。分步练习不计真实秒伤。','6b351c8d0000000013004432'],
+ ['精干 · 纯棍重轻交替',{staff:true,wei:100,form:2},'heavy light heavy light light light end','从满威练一个输出窗口。先重后轻，交替打两组，再接轻派生和斡旋六合。根据玩家手法拆解的练习，非逐帧复现。','6b2e80010000000028010986'],
+ ['灵动 · 刀轻派生追击',{form:1,wei:100},'light light end','刀轻免蓄进场，再用轻派生命中，观察探骊捉影自动追击。非止戈机制演示。','6b2fac520000000004027c57'],
+ ['丰颐 · 横扫挡招',{form:3,wei:50,staff:true},'special guard heavy light light end','假设舞棍挡到一记强招，回 50 后收招入场。格挡与通用卸势分开算。','6b2fac520000000004027c57'],
+ ['卸势 · 差十点满威',{wei:90},'block light light swap heavy end','非止戈双武学，成功卸势回 10。满威后可直接免蓄。','6b350569000000000901b622'],
+ ['弹反 · 棍武学起手',{staff:true,wei:0},'q parry heavy light light swap light light end','带苍龙未旦。假设棍弹反成功且逐星退月命中，直接进入上青霄，本次不叠凛威。','6b2e7240000000001100f794'],
+ ['返还 · 两层凛威连进',{staff:true,wei:50,stacks:1},'q q heavy light light end light light swap heavy end','先叠第二层凛威。倒计时结束再结算，下一轮换轻蓄起手。'],
+ ['六重 · 气竭刷新',{beans:2,wei:100,tier:6,daze:3},'special light heavy cancel ex swap heavy light light heavy swap light light end','先消耗三豆，再模拟气竭，用棍轻派生触发苍龙未旦六重刷新。','6b2e7240000000001100f794']
+];
+let mode=0,route=0,s=init(routes[0][1]),base={...routes[0][1]},idx=0,log=[],undo=[],peek=false,warning='',running=false,lastTime=0,errors=0;
+const sequence=()=>routes[route][2].split(' ');
+function reset(opts=routes[route][1]){
+ s=init(opts);base={...opts};idx=0;log=[];undo=[];peek=running=false;warning='';errors=0;
+ if(page===2)lab()
+}
+// 身形只影响解锁；这里选择查看的招式，不更改游戏或练习场配置。
+const forms=[
+ {name:'沧溟两生',body:'健壮',weapon:'横刀',style:'一刀重斩',match:'想把伤害集中在一刀',scene:'首领刚出完一套招，停在你面前。你想用横刀集中打一记重斩。',reason:'这招重在一刀命中。首领还在乱跑时，先等它停下，避免把重斩打空。',plan:'示例从两豆、满龙威开始。先用刀特殊技挂迷津，再用刀轻免蓄进入上青霄，拿到第三豆。最后用刀重打出沧溟两生。',link:'豆子决定本练习能否出招，迷津用于增伤。没有迷津也能练这一刀。盘龙凛威决定退场返还，不能当豆子花。',trap:'装了另一招时，三豆也不会自动把它换成沧溟两生。',related:'豆子 迷津 覆泽 刀重蓄'},
+ {name:'探骊捉影',body:'灵动',weapon:'横刀',style:'穿梭连斩',match:'想用横刀连续穿行斩击',scene:'你希望用刀快速穿过敌人，在移动中连续打出多次斩击。',reason:'同样是横刀，这招把攻击分成多段。想练的是持续命中，而非只看第一刀。',plan:'每次进上青霄攒一格，最多两格。刀特殊技或刀轻派生命中时会自动花一格追击。退场后有余量仍能用，想留给下一个目标就留心这两个动作。',link:'有对应天赋时，刀特殊技命中后能给目标挂迷津。迷津留在被击中的目标身上。要给新目标补迷津时，记得这次踢刀也可能消耗一格。',trap:'穿梭描述的是移动方式。不要仅凭动画把移动当成无敌或把每一刀都算成一次回威。',related:'刀特殊技 迷津 易武'},
+ {name:'斡旋六合',body:'精干',weapon:'盘龙棍',style:'翻身下击',match:'想用盘龙棍从上往下打',scene:'你拿着盘龙棍，想翻身跃起，从敌人上方向下打击。',reason:'这招的辨认点是上下翻转、向下打击。另一招赫日行空的主要动作是横向扫击。',plan:'非止戈每次进场攒一格，上限两格。先棍重再棍轻，交替使用能让前一招再次可用。最后棍轻后再轻击出派生，再按轻击消耗一格下击。',link:'棍重蓄能接近目标，还能用乘云强化下一组棍轻和派生。盘龙凛威用于退场返还，不能单凭两层凛威判断下击就绪。',trap:'腾空是招式动作。没有依据把它写成需要先手动起跳，也不要默认空中能避开所有攻击。',related:'棍重蓄 乘云 上青霄 盘龙凛威'},
+ {name:'赫日行空',body:'丰颐',weapon:'盘龙棍',style:'横扫与格挡',match:'需要大范围横扫，单人兼顾防御',scene:'单人战斗中，身边聚着几名敌人。你想横扫周围，还希望招式本身能格挡。',reason:'赫日行空借惯性扫过较大范围。单人玩法中还可借舞棍格挡来招。',plan:'替换棍特殊技，不等三豆。对准敌人来招舞棍。模拟按玩家整理，挡普通招回 20、强招回 50，收招满威就能进青霄。实战还需耐力。',link:'舞棍格挡看横扫时是否挡到来招，棍武学弹反看兼山定势的时机，通用卸势则要按卸势键。三者分别结算。',trap:'可格挡不等于全程无敌，也不能据此确定能拦住首领的每一种招式。',related:'棍武学技 棍弹反 卸势'}
+];
+let formIndex=0,question=0,answer=-1;
+const order=[3,1,2,0];
+function formGuide(){
+ const f=forms[formIndex],other=forms[formIndex^1];
+ $('main').innerHTML=`<div class="spread"><h2>四种身形，四招怎么选？</h2><button class="link" data-quiz="0">做四道选招题 →</button></div>
+ <p>达到对应身形就能解锁招式，之后换身形也能继续用。<strong>刀和棍合起来只能装一招。</strong>易武只切换武器，无法同时带上第二招。</p>
+ <div class="form-grid">${forms.map((t,i)=>`<button class="form-card ${i===formIndex?'on':''}" data-form="${i}" aria-pressed="${i===formIndex}"><span>${ico(i<2?'刀':'棍')} ${t.weapon} · ${t.body}解锁</span><b>${t.name}</b>${t.style}</button>`).join('')}</div>
+ <article class="panel"><div class="spread"><h2>${f.name}</h2><span class="pill">${f.match}</span></div>
+ <div class="form-copy"><section><h3>看动作</h3><p>${docs.find(d=>d[1]===f.name)[3]}</p><p>${f.reason}</p>
+ <button data-form="${formIndex^1}" class="link">对比${other.weapon}另一招 · ${other.name} →</button>
+ <h3>什么时候接？</h3><p>${f.plan}</p></section><section><h3>和哪些效果有关？</h3><p>${f.link}</p>
+ <div class="row">${refs(f.related)}</div><div class="tip"><b>容易混淆的地方</b><br>${f.trap}</div></section></div>
+ <div class="rule"></div><div class="spread"><button class="primary" data-drill="${[0,4,3,5][formIndex]}">练这套招式 →</button><button class="link" data-quiz="${order.indexOf(formIndex)}">练习判断时机</button>${formIndex===0?'<button class="link" data-lesson="4">实操 · 三豆重斩 →</button>':'<button class="link" data-doc="'+f.name+'">在图鉴中查看 ↗</button>'}</div>
+ <p class="note">${formIndex===0?'本页依照玩家木桩路线演示健壮重斩。':'按实装面板匹配身形，操作与资源根据玩家攻略做分步演示。'} 选中卡片只切换讲解。</p></article>
+ <p class="muted">查看 <a target="_blank" rel="noopener" href="https://www.xiaohongshu.com/explore/6b2e7240000000001100f794">游戏内锻体面板（图一）</a>。动作参考 <a href="https://www.yysls.cn/news/official/20261215/37780_1322973.html" target="_blank" rel="noopener">官方流派介绍 ↗</a>。实战建议用于理解选招思路。<a href="https://www.bilibili.com/video/BV1fWSMzaEDT/" target="_blank" rel="noopener">玩家木桩演示 ↗</a></p>`
+}
+function formQuiz(){
+ const target=order[question],f=forms[target],correct=target===answer;
+ modal('选招练习 · '+(question+1)+' / 4',`<p>${f.scene}</p><div class="quiz-grid">${forms.map((t,i)=>`<button data-pick="${i}" class="${i===answer?'primary':''}">${t.name}</button>`).join('')}</div>
+ <div aria-live="polite">${answer<0?'<p class="muted">先判断武器，再看动作和目标位置。</p>':`<div class="tip">${correct?'选对了。'+f.reason:forms[answer].name+'是'+forms[answer].weapon+'的'+forms[answer].style+'。再想想，题目需要的是哪种动作？'}</div>`}</div>
+ <div class="spread"><button class="link" data-solution="${target}">查看对应讲解</button>${correct?`<button class="primary" data-quiz="${(question+1)%4}">${question===3?'回到第一题':'下一题 →'}</button>`:''}</div>`)
+}
+
+function tryDoc(d){
+ if(d[0]===4){formIndex=forms.findIndex(t=>t.name===d[1]);go(4);return}
+ let [g,n]=d;mode=2;
+ let opts={staff:g===1||n==='盘龙凛威',wei:g===1?0:50};
+ if(['上青霄','易武','刀轻派生','棍轻派生'].includes(n))opts.wei=100;
+ if(n==='盘龙凛威')opts.stacks=1;
+ if(n==='乘云'||n==='棍重蓄')Object.assign(opts,{staff:true,wei:100});
+ if(n==='龙游')Object.assign(opts,{staff:true,tier:6});
+ if(n==='屏息')Object.assign(opts,{staff:true,ready:true});
+ if(n==='卸势')opts.wei=90;
+ if(n==='会意转会心')opts.mist=30;
+ if(n==='覆泽')Object.assign(opts,{tier:6,beans:2,daze:3,wei:100});
+ if(n==='潜鳞')opts.hidden=3;
+ if(n==='豆子')Object.assign(opts,{beans:2,wei:100});
+ if(['气竭','大泽生云'].includes(n))Object.assign(opts,{tier:6,wei:100});
+ if(n==='棍弹反'||n==='棍二段')opts.ready=true;
+ reset(opts);go(2)
+}
+function why(s,k){
+ if(k==='guard')return '模拟舞棍挡到强招，回 50 点，收招满威进场。';
+ if(k==='block')return '这一击真的卸到了，双武学在非止戈回复 10 点。';
+ if(s.air&&k==='light')return '再按轻击，消耗一格打出斡旋六合。';
+ if(s.staff&&s.form===3&&k==='special')return '赫日行空替换棍特殊技。舞棍时看敌人的来招。';
+ if(s.form===1&&!s.staff&&s.beans&&s.follow&&k==='light')return '刀轻派生命中，消耗一格自动追击。';
+ if(s.sky&&s.staff&&k==='light'&&!s.follow&&s.wind)return '棍重给了乘云，这次棍轻和派生增伤 '+s.wind+'%。';
+ if(s.sky&&s.staff&&k==='heavy')return '棍重突进，拿乘云。下一次棍轻和派生可增伤。';
+ if(k==='swap')return (s.staff?'切到横刀。':'切到盘龙棍。')+(s.sky?'用另一把武器的免蓄。':'看当前龙威决定要不要补威。');
+ if(k==='cancel')return '等伤害出现再收招。这里没有挡到来招，不增加龙威。';
+ if(k==='special'&&s.hits)return '重新给目标挂迷津，覆盖下一段输出。';
+ if(big(s,k))return '三豆已齐或即将攒齐，用横刀重击消耗三豆。';
+ if(k==='heavy'||k==='light'){
+ if(k==='light'&&s.follow)return s.ex?'派生命中气竭目标，触发六重刷新。':'接上一次轻蓄的后续攻击，不再扣一次免蓄。';
+ if(s.sky)return s.staff?(k==='heavy'?'用棍重追击远处的首领。':'用链棍覆盖更大范围，准备接派生。'):'利用横刀剩下的免蓄机会。';
+ if(s.wei===100)return s.form===0&&s.beans===2?'用轻蓄进场拿第三豆，把横刀重击留给爆发。':'已经满威，直接免蓄进入上青霄，这一招也会命中。';
+ return '消耗潜鳞，用一次免蓄重击补足龙威。'
+ }
+ return ({special:s.staff?'用棍特殊技补满剩余龙威。':'先给目标挂迷津，让后续招式吃到增伤。',q:s.staff?(s.ready?'主动打出第二段，回威并叠一层凛威。':'武学技起手，准备观察敌人。'):'先拿潜鳞，下一招可以免蓄。',swap:s.sky?'换另一把武器，用它还没花掉的免蓄。':'切回横刀准备补满龙威。',cancel:'等重斩命中再收招。这一步不算成功卸势。',end:s.stacks===2?'等待这轮结束，观察两层凛威的结算。':'模拟倒计时走完，观察还剩哪些资源。',parry:'假设敌人在挥棍时攻来，你已成功反击。',ex:'标记首领气竭，准备让下一组轻击派生命中。'})[k]||''
+}
+function lab(){
+ $('main').innerHTML=`<div class="spread title"><div><h2>连招练习场</h2><button class="link" data-page="4">${forms[s.form].body} · ${forms[s.form].name}　查看身形招式 ↗</button></div><div class="tabs">${['逐步跟练','盲打默写','自由练习'].map((t,i)=>`<button class="${mode===i?'on':''}" data-mode="${i}">${t}</button>`).join('')}</div></div>
+ <div class="spread"><div class="row">${mode===2?`<button data-do="clock" id="clock">${running?'暂停计时':'开始实时计时'}</button><button data-do="config">调整起点与心法</button><small>${s.tier?s.tier+'重示例':'基础练习'}</small>`:`<select id="route" aria-label="练习路线">${routes.map(([n],i)=>`<option value="${i}" ${route===i?'selected':''}>${n}</option>`).join('')}</select>${mode===1?'<button data-do="peek">提示一步</button>':'<button data-do="overview">连招总览</button><button data-do="branch">从这里自由变招</button>'}`}</div><div class="row"><button class="link" data-do="undo">↶ 撤销一步</button><button class="link" data-do="reset">${ico('转',16)} 重来</button></div></div>
+ <div class="lab"><article class="panel"><div id="board"></div><div class="pad" id="pad"></div><div class="row events" id="events"></div>
+ <div class="arena" id="arena">鼠标练习区 · 在这里按鼠标键出招</div>
+ <div class="flash" aria-live="polite" id="warning"></div></article><aside class="panel"><div id="aside"></div><div class="rule"></div><div class="spread"><h3>出招记录</h3><span id="score" class="muted"></span></div><div id="log" class="log"></div></aside></div>
+ <p class="muted">${mode===2?'默认分步，点击「经过 1 秒」推进，或开启实时计时。':'跟练和默写按步骤推进，碰到「等到退场」时点对应按钮。'} 轻、重键代表相应蓄力招式，实战无免蓄时需长按。Tab 默认易武，Shift + Tab 可移动焦点。<button class="link" data-page="3">模拟条件 ↗</button></p>`;
+ if($('route'))$('route').onchange=e=>{route=+e.target.value;reset()};
+ drawLab()
+}
+function drawLab(timerOnly=false){
+ if(page!==2)return;
+ let seq=sequence(),end=mode!==2&&idx>=seq.length,blind=mode===1&&!peek,next=mode===2?null:seq[idx];
+ $('board').innerHTML=`<div class="spread"><span class="cap">${mode===2?(running?'实时计时中':'分步练习'):`第 ${Math.max(1,s.round+(!end&&!s.sky?1:0))} 轮　·　第 ${Math.min(idx+1,seq.length)} / ${seq.length} 步`}</span><small>进入青霄 ${s.round} 次　·　${forms[s.form].name} ${s.hits} 次</small></div>
+ ${hud(s,true)}<div class="tip">${end?`<strong>本套完成</strong>　${errors?'误按 '+errors+' 次':'全程正确'}　<button class="link" data-do="reset">再练一遍</button>　<button class="link" data-do="branch">继续自由练</button>`:mode===2?advice(s):blind?'回想下一步。需要帮助可点「提示一步」。':`<strong>${key(next)}${label(s,next)}</strong>　${why(s,next)}`}</div>`;
+ if(timerOnly)return;
+ const btn=k=>`<button data-act="${k}" class="keybtn ${next===k&&!blind?'on':''}" ${end?'disabled':''}>${key(k)}${label(s,k)}</button>`;
+ $('pad').innerHTML=[...Object.keys(keys),'end'].map(btn).join('');
+ $('events').innerHTML=(s.spin?['guard','soft','miss']:mode===2?['block','parry','ex','delay','break']:['block','parry','ex']).map(btn).join('');
+ $('warning').textContent=warning;
+ $('score').textContent=log.length+' 条';
+ $('log').innerHTML=log.slice(-65).reverse().map(([t,m])=>`<div><strong>${t}</strong><small>${m}</small></div>`).join('')||'<p class="note">出招后，这里会显示消耗了什么、获得了什么。</p>';
+ $('aside').innerHTML=mode===2?`<div class="note">「卸势收招」只取消动作。要模拟真的挡到攻击，请点「卸势成功」。棍弹反需要先用棍武学技。</div>`:`<span class="pill">${s.tier===6?'苍龙未旦 + 大泽生云 · 双六重':'苍龙未旦 · 基础示例'}</span><p class="note">${routes[route][3]}</p>${routes[route][4]?`<a class="note" href="https://www.xiaohongshu.com/explore/${routes[route][4]}" target="_blank" rel="noopener">对照来源 ↗</a>`:''}${mode===0?`<div class="seq">${seq.slice(idx,idx+4).map((k,i)=>`<span class="${i?'':'on'}">${names[k]}</span>`).join('')}</div>`:''}`;
+ if($('clock'))$('clock').textContent=running?'暂停计时':'开始实时计时'
+}
+function run(k,amount){
+ if(mode!==2){
+ const n=sequence()[idx];if(!n)return;
+ if(k!==n){errors++;warning=mode===1?'顺序不同，状态已保留。':'这套示例下一步是「'+label(s,n)+'」。想试其他接法，点「从这里自由变招」。';drawLab();return}
+ }
+ let before={s:structuredClone(s),idx,length:log.length},name=label(s,k);
+ let r=act(s,k,amount);
+ if(r.error)warning=r.error;
+ else{
+ undo.push(before);if(undo.length>150)undo.shift();
+ log.push([name,r.msg]);warning='';peek=false;if(mode!==2)idx++;
+ }
+ drawLab()
+}
+function overview(){
+ const state=init(routes[route][1]);
+ let part=1;
+ const rows=sequence().map((k,i)=>{
+ const title=label(state,k),note=why(state,k),section=part;
+ act(state,k);
+ if(k==='end')part++;
+ return `<button data-jump="${i}" class="${i===idx?'current':''}"><b>第 ${section} 轮 · ${i+1}　${key(k)}${title}</b><br><small>${note}</small></button>`
+ }).join('');
+ modal('连招总览',`<p>${routes[route][0]}</p><small>点任一步，可带着前面已获得的资源从该步开始。也可以在跟练中随时改成自由练习。</small><div class="overview">${rows}</div>`);
+ dlg.querySelector('.current')?.scrollIntoView({block:'nearest'})
+}
+function jumpTo(i){
+ dlg.close();reset();
+ for(let k of sequence().slice(0,i)){
+ const name=label(s,k),r=act(s,k);log.push([name,r.msg]);idx++
+ }
+ drawLab()
+}
+function frame(){
+ if(!running||page!==2||mode!==2)return;
+ let t=performance.now(),dt=(t-lastTime)/1000;lastTime=t;
+ if(s.sky||s.hidden||s.mist||s.excd||s.charges<2||s.cd){
+ const pending=!!s.hidden;let msg=tick(s,dt);if(msg)log.push(['上青霄结束',msg]);
+ drawLab(!msg&&pending===!!s.hidden)
+ }
+}
+setInterval(frame,100);
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&running){running=false;drawLab()}});
+function notes(){
+ $('main').innerHTML=`<article class="panel notes"><div class="spread"><h2>这次技能改了什么？</h2><span class="mark">截至 2026.12.31</span></div>
+ <p>国服非止戈。依据 12 月 30 日游戏邮件、玩家公开的技能面板和更新后实战路线整理。练习默认双武学已装备，目标是首领，招式能命中。</p>
+ <h3>满威直接用免蓄，棍二段要看目标</h3>
+ <p>「苍龙未旦」零重就能让满威后的第一招免蓄进入上青霄。常态「兼山定势」未弹反时再接「乱云渡野」，命中非玩家目标拿一层盘龙凛威。叠满两层后退场返 100。弹反成功会改走「逐星退月」，不会拿这层凛威。</p>
+ <h3>卸势和弹反，分开练</h3><p>非止戈同时装备这两门武学，成功卸势回 10 龙威。空按卸势取消收招不回威。棍弹反在单人的判定窗口调整至与多人副本一致，反击命中还有屏息机会。</p>
+ <h3>常态下怎么攒龙威？（回威速查表）</h3>${weiGainSection(true)}
+ <h3>哪些招式更难打断？</h3><p>非止戈在青霄外，刀棍重蓄和轻派生增加强韧。青霄内的轻蓄、轻派生和重蓄冲击力提高，更容易使敌人僵直。</p>
+ <h3>选哪一套练？</h3><p>新手先练十人本三轮。先用棍二段拿第一层，第二轮退场就能返满。想练轻派生再选刀起手三刀，第三轮退场才返满。两者都不要求首领攻击你。纯棍练习从满威开始，专练重轻交替。</p>
+ <div class="row"><button class="primary" data-drill="0">十人本三轮</button><button data-drill="2">刀起手三刀</button><button data-drill="3">纯棍交替</button></div>
+ <h3>练习做了哪些简化？</h3>
+ <p>两份主路线略去开场笛、灯等可选奇术。十人本以作者置顶文字为准，续打按其原则展开。长循环按作者图示保留沧溟后普通刀重，返满后略去补威动作。双六重是教学配置，未核实作者的全部配装。主路线示范一种顺序，切到自由练习可改变顺序。</p>
+ <p>练习用棍特殊技命中回 20 点作为示例，丰颐格挡回威按普通招 20 点、强招 50 点演示。这些数值仅用于练习。默认带苍龙未旦与大泽生云，基础示例、续时和双六重分别演示不同效果。模拟刀武学技按两次充能、12 秒回复一层。棍武学技只模拟常态出招。棍武学调息、耐力、敌方动作与伤害不计。分步模式只在等待时走表，青霄按 7.5 秒练习，精干按 9.5 秒。弹反溢出按最多 50 点简化。模拟统一把棍二段拆成两次武学键，轻派生单独按一次轻击，普通棍特殊技合并两段。纯棍、灵动和丰颐按玩家整理演示，不代表精确帧数或最高伤害。</p>
+ <h3>核对资料</h3>
+ ${[['6b350569000000000901b622','平生好 · 更新邮件完整截图，含苍龙未旦零重'],['6b350a870000000026013ab5','稻香的小号 · 同日邮件，含凛威与卸势'],['6b2e7240000000001100f794','鬼鬼 · 实装锻体、心法与天赋面板，旧返还数值已更新'],['6b3522d4000000000202e6d2','Peanut · 12 月 30 日十人桩无格反，置顶图'],['6b351c8d0000000013004432','土豆 · 更新后两分钟练习，作者回复图'],['6b356d14000000002a004a53','慕娉 · 热补丁纯棍实战参考'],['6b2e80010000000028010986','最寒枝 · 精干棍重轻交替'],['6b2fac520000000004027c57','小咪啰酱 · 技能整理，身形触发与普通回威参考']].map(([id,t])=>`<a target="_blank" rel="noopener" href="https://www.xiaohongshu.com/explore/${id}">${t} ↗</a>`).join('')}
+ <p class="note">小红书可能需要登录。早期官网展示的精干和灵动与游戏内面板相反，本页采用实装面板。</p>
+ <a target="_blank" rel="noopener" href="https://www.yysls.cn/news/official/20261215/37780_1322973.html">官网 · 两把武器、免蓄和四种身形招式 ↗</a>
+ <a target="_blank" rel="noopener" href="https://www.taptap.cn/moment/887054744340662741?group_id=337554">TapTap · 燕小云「裂石·霄流派体验优化」预告 ↗</a>
+ <a target="_blank" rel="noopener" href="https://www.yysls.cn/news/update/20261228/40412_1324201.html">官网 · 12 月 29 日在线修复，含砺刃与满威状态修复 ↗</a>
+ <a target="_blank" rel="noopener" href="https://www.yysls.cn/news/update/">官网 · 最新更新公告列表 ↗</a>
+ <a target="_blank" rel="noopener" href="https://www.bilibili.com/video/BV1RL21zQEpt/">玩家实战 · 12 月 30 日十人本弹反路线（仅参考打法） ↗</a>
+ <a target="_blank" rel="noopener" href="https://www.bilibili.com/video/BV1fWSMzaEDT/">玩家演示 · 盘龙棍、横刀和四种锻体技 ↗</a>
+ <div class="row"><button class="primary" data-page="0">回到入门课</button><button data-page="2">去练习场</button></div></article>`
+}
+const dlg=$('dialog');
+let listen=null;
+function modal(title,body){
+ running=false;if(page===2)drawLab();
+ dlg.innerHTML=`<div class="spread"><h3>${title}</h3><button class="link" data-do="close">关闭 ×</button></div>${body}`;
+ if(!dlg.open)dlg.showModal()
+}
+function config(){
+ modal('调整自由练习起点',`<p class="note">应用后从所选条件重新开始。</p>
+ <div class="spread"><label for="w">武器</label><select id="w"><option>横刀</option><option ${s.staff?'selected':''}>盘龙棍</option></select></div>
+ ${[['wei','龙威',100],['beans','豆子',3],['stacks','盘龙凛威',2]].map(([k,n,m])=>`<label class="spread">${n}（0–${m}）<input id="${k}" type="number" min="0" max="${m}" value="${s[k]}" required></label>`).join('')}
+ <label class="spread">锻体技<select id="formSelect">${forms.map((f,i)=>`<option value="${i}" ${s.form===i?'selected':''}>${f.body} · ${f.name}</option>`).join('')}</select></label><small>豆数按所选招式上限自动截取。基础练习默认携带苍龙未旦与大泽生云。</small>
+ <label class="spread">返还天赋<input id="tal" type="checkbox" ${s.talent?'checked':''}></label>
+ <label class="spread">心法示例<select id="tier">${['基础 · 乘云与覆泽','大泽续时示例','双六重 · 气竭刷新'].map((v,i)=>`<option value="${i*3}" ${s.tier===i*3?'selected':''}>${v}</option>`).join('')}</select></label>
+ <button class="primary" data-do="applyConfig">开始练习</button>`)
+}
+function keyDialog(msg=''){
+ modal('自定义键位',`<p class="muted">点右侧键位后按新键，也可在下方感应区按鼠标键或滚动。Esc 退出设置。</p>${Object.keys(keys).map(k=>`<div class="spread">${keys[k][2]}<button data-bind="${k}" class="${listen===k?'primary':''}">${listen===k?'请按新键':escapeText(binds[k].label)}</button></div>`).join('')}
+ <div class="arena" id="capture">鼠标按键与滚轮感应区</div><div class="spread"><span class="muted">${msg}</span><button data-do="default">恢复默认</button></div>`)
+}
+function capture(code,label){
+ if(Object.keys(binds).some(k=>k!==listen&&binds[k].code===code))return keyDialog('该键已占用，请换一个。');
+ binds[listen]={code,label};listen=null;
+ keyDialog(save('lieshixiao_keybinds_v2',binds)?'已保存':'本次有效，浏览器未允许保存')
+}
+dlg.onclose=()=>{listen=null;if(page===2)drawLab();if(page===0)course()};
+$('bind').onclick=()=>keyDialog();
+function go(i){
+ page=i;running=false;
+ $('branch').textContent='main · '+['intro','index','lab','notes','forms'][i];
+ $('nav').innerHTML=[[0,'1:入门'],[1,'2:图鉴'],[4,'3:身形'],[2,'4:练习'],[3,'5:说明']].map(([j,n])=>`<button data-page="${j}" class="${j===i?'on':''}" ${j===i?'aria-current="page"':''}>${n}</button>`).join('')+'<span class="cursor" aria-hidden="true"></span>';
+ $('hero').hidden=page!==0;
+ [course,catalog,lab,notes,formGuide][i]();window.scrollTo(0,0)
+}
+function action(k){if(page===0)learn(k);if(page===2)run(k)}
+document.addEventListener('click',e=>{
+ const b=e.target.closest('button');if(!b||b.disabled)return;
+ const d=b.dataset;
+ if('page'in d){if(page===2&&+d.page===4)formIndex=s.form;go(+d.page)}
+ if('lesson'in d){if(page!==0)go(0);startLesson(+d.lesson)}
+ if('drill'in d){mode=0;route=+d.drill;reset();go(2)}
+ if('form'in d){formIndex=+d.form;formGuide()}
+ if('quiz'in d){question=+d.quiz;answer=-1;formQuiz()}
+ if('pick'in d){answer=+d.pick;formQuiz()}
+ if('solution'in d){dlg.close();formIndex=+d.solution;go(4)}
+ if('act'in d)action(d.act);
+ if('doc'in d)openDoc(d.doc);
+ if('entry'in d){doc=docs[+d.entry];showDoc()}
+ if('filter'in d){filter=+d.filter;doc=null;query='';catalog()}
+ if('try'in d)tryDoc(docs[+d.try]);
+ if('mode'in d&&+d.mode!==mode){mode=+d.mode;if(mode===2){warning='';lab()}else reset()}
+ if('jump'in d)jumpTo(+d.jump);
+ if(d.bind){listen=d.bind;keyDialog()}
+ switch(d.do){
+ case 'close':dlg.close();break;
+ case 'default':binds=defaults();listen=null;save('lieshixiao_keybinds_v2',binds);keyDialog('已恢复默认');break;
+ case 'overview':overview();break;
+ case 'config':config();break;
+ case 'applyConfig':
+ if([...dlg.querySelectorAll('input')].every(x=>x.reportValidity())){
+ const opts={form:+$('formSelect').value,staff:$('w').selectedIndex===1,wei:+$('wei').value,beans:+$('beans').value,stacks:$('tal').checked?+$('stacks').value:0,talent:$('tal').checked,tier:+$('tier').value};
+ dlg.close();reset(opts)}break;
+ case 'reset':reset(base);break;
+ case 'clock':running=!running;lastTime=performance.now();drawLab();break;
+ case 'peek':peek=true;drawLab();break;
+ case 'branch':mode=2;warning='';lab();break;
+ case 'undo':{
+ running=false;let prev=undo.pop();
+ if(prev){s=prev.s;idx=prev.idx;log.length=prev.length;warning='';peek=false}else warning='已在起点。';drawLab();break
+ }
+ }
+});
+function match(code){
+ const k=Object.keys(binds).find(k=>binds[k].code===code);
+ if(!k||dlg.open||![0,2].includes(page))return false;
+ if(!page&&!lessons[lesson][6][li]?.[0].split(' ').includes(k))return false;
+ action(k);return true
+}
+document.addEventListener('keydown',e=>{
+ if(e.ctrlKey||e.altKey||e.metaKey||e.isComposing||e.code==='Escape')return;
+ if(dlg.open&&listen){
+ e.preventDefault();if(!e.repeat)capture(e.code,({Backquote:'~',Space:'Space'})[e.code]||e.code.replace(/^Key|^Digit/,''));return}
+ if(e.target.closest('select,input,textarea')||e.shiftKey&&e.code==='Tab'||dlg.open)return;
+ if(e.repeat){if(page===2&&Object.values(binds).some(v=>v.code===e.code))e.preventDefault();return}
+ if(match(e.code))e.preventDefault()
+});
+document.addEventListener('mousedown',e=>{
+ if(e.target.closest('#capture')&&listen){e.preventDefault();capture('Mouse'+e.button,['左键','中键','右键','侧键1','侧键2'][e.button]||'鼠标'+e.button)}
+ else if(e.target.closest('#arena')&&match('Mouse'+e.button))e.preventDefault()
+});
+document.addEventListener('contextmenu',e=>{if(e.target.closest('.arena'))e.preventDefault()});
+let lastWheel=0;
+document.addEventListener('wheel',e=>{
+ if(!e.target.closest('.arena'))return;
+ if(listen){e.preventDefault();capture('Wheel','滚轮')}
+ else if(Date.now()-lastWheel>220&&match('Wheel')){e.preventDefault();lastWheel=Date.now()}
+},{passive:false});
+go(0);
+</script></body></html>
